@@ -27,7 +27,7 @@ extension AppModel {
     /// The reason in the user's words for one row.
     func failedReason(_ row: FailedHost) -> String {
         let exitName = UUID(uuidString: row.exit).flatMap { store.exitName(id: $0) }
-        return FailedText.reason(row.reason, exitName: exitName)
+        return FailedText.summary(row, exitName: exitName)
     }
 
     /// `direct`, the tunnel or group name, or `—` for a blocked lookup.

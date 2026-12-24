@@ -35,6 +35,12 @@ final class AppModel {
     /// Latest traffic sample (F9); nil while off and when no sample arrived for
     /// `TrafficFormat.staleAfter` seconds, so the popover shows `—` instead of stale figures.
     private(set) var traffic: TrafficSnapshot?
+    /// Last known per-tunnel latency (F14), preserved across brief sing-box restarts so
+    /// toggling one tunnel does not blank or reset the other tunnels' latency.
+    private(set) var cachedLatency: [String: LatencySample] = [:]
+    /// Last known per-group active member (F16), updated only on change so views that read
+    /// group state do not re-render on every 1 s traffic counter tick.
+    private(set) var cachedGroupStates: [String: GroupState] = [:]
     /// Recent rows dismissed with × (F15); forgotten on Turn On.
     var hiddenRecentHosts: Set<String> = []
     /// Tunnels whose OpenVPN body / VLESS UUID is not in Keychain (imported without secrets).
@@ -66,6 +72,14 @@ final class AppModel {
     var hiddenFailedHosts: Set<String> = []
     /// Last tunnel used by quick add.
     var quickAddTarget: RuleTarget?
+    var listRouteUndo: ListRouteUndo?
+    var listUndoTask: Task<Void, Never>?
+    var pendingListInput = ""
+    /// F14 / L2: on-demand host probe state keyed by rule or trace key; never persisted.
+    var activeProbeKey: String?
+    var probeStates: [String: HostProbeState] = [:]
+    var batchProbe: BatchProbeProgress?
+    var batchProbeTask: Task<Void, Never>?
     /// Set by the scenes; `openWindow` is only reachable from views.
     var windowOpener: ((String) -> Void)?
 
@@ -79,7 +93,7 @@ final class AppModel {
     private(set) var fakeIPs = FakeIPIndex()
     let secrets: any SecretStore
     private let repository: StoreRepository
-    private let client = DaemonClient()
+    let client = DaemonClient()
     private let helper = HelperInstaller()
     let guideStore = GuideStore()
     let notifier = Notifier()
@@ -102,18 +116,21 @@ final class AppModel {
     /// F20: when `exitsBaseline` was taken.
     var exitsResetAt: Date?
     private(set) var lastPlan: RuntimePlan?
+    private(set) var lastPlanStore: Store?
     /// F21: why the last apply did not go through; nil after a successful one.
     private(set) var lastApplyError: String?
     /// F21: the control socket (docs/design/09-wayforkctl.md); nil until bootstrap.
     var controlServer: ControlServer?
-    /// F21: the command-line change waiting for `confirm`.
-    var controlPending: PendingControlChange?
-    var controlDeadlineTask: Task<Void, Never>?
+    /// F25: guarded change engine & journal (`control-pending.json`).
+    @ObservationIgnored private(set) lazy var controlEngine = ControlChangeEngine(
+        adapter: AppModelControlAdapter(self))
+    @ObservationIgnored nonisolated(unsafe) private var wakeObserver: (any NSObjectProtocol)?
     private var bootstrapped = false
     /// Re-applies when the system resolvers or the default gateway change: the resolvers are
     /// routed into the TUN (docs/design/03-routing.md, "Notes on specific choices").
     private var dnsWatcher: SystemDNS.Watcher?
-    private var appliedSystemDNS: SystemDNS.Snapshot?
+    private(set) var appliedSystemDNS: SystemDNS.Snapshot?
+    private(set) var lastNetworkChange: Date?
 
     init(
         secrets: any SecretStore = KeychainSecretStore(),
@@ -139,6 +156,19 @@ final class AppModel {
         client.onInvalidation = { [weak self] in self?.handleDaemonInvalidation() }
         dnsWatcher = SystemDNS.Watcher(queue: .main) { [weak self] in
             MainActor.assumeIsolated { self?.systemDNSChanged() }
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                await self?.controlEngine.checkDeadlineIfOverdue()
+            }
+        }
+    }
+
+    deinit {
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
         }
     }
 
@@ -186,7 +216,9 @@ final class AppModel {
     var settings: Settings { store.settings }
 
     var ruleIssues: [UUID: [RuleIssue]] {
-        RuleValidator.validate(store, localNetworks: localNetworks)
+        RuleValidator.validate(
+            store, localNetworks: localNetworks,
+            routedExitIDs: RuleValidator.availableExitIDs(store, missingSecrets: missingSecrets))
     }
 
     /// The Mac's own networks for the "covers your LAN" chip (F11), looked up at most every
@@ -212,9 +244,24 @@ final class AppModel {
 
     var directTraffic: TrafficCounters? { traffic?.direct }
 
+    /// True while sing-box is restarting under an active session (e.g. toggling a tunnel).
+    var isEngineRestarting: Bool {
+        guard desiredOn, transition != .stopping, let engine = status?.engine else { return false }
+        switch engine {
+        case .stopped, .starting: return true
+        case .running, .failed: return false
+        }
+    }
+
+    var latencySamples: [String: LatencySample] {
+        cachedLatency
+    }
+
     /// Latest probe of a tunnel (F14); nil before the first round or without a fresh sample.
     func latency(for tunnel: Tunnel) -> LatencySample? {
-        traffic?.latency[tunnel.id.uuidString.lowercased()]
+        guard desiredOn, tunnel.isEnabled else { return nil }
+        if case .openVPN = tunnel.kind, tunnelState(tunnel.id)?.isConnected != true { return nil }
+        return latencySamples[tunnel.id.uuidString.lowercased()]
     }
 
     func ruleCount(for tunnelID: UUID) -> Int {
@@ -301,9 +348,15 @@ final class AppModel {
         guard !bootstrapped else { return }
         bootstrapped = true
         logs.app(.info, "Wayfork \(appVersion) starting")
+        var canPruneOrphans = false
         do {
             let result = try await repository.load()
             store = result.store
+            canPruneOrphans = result.corruptBackup == nil
+            if let summary = result.migrationSummary {
+                logs.app(.info, summary)
+                Alerts.show(title: "Rules upgraded to lists", message: summary)
+            }
             if let backup = result.corruptBackup {
                 logs.app(.error, "store.json was unreadable; backup at \(backup.path)")
                 if Alerts.show(
@@ -326,9 +379,11 @@ final class AppModel {
         } catch {
             logs.app(.error, "cannot load store: \(error)")
         }
-        revertLeftoverControlChange()
+        await controlEngine.recoverLeftoverOnLaunch(reconcileRuntime: false)
         startControlServer()
-        try? secrets.removeOrphans(keeping: store)
+        if canPruneOrphans && !persistenceDisabled {
+            try? secrets.removeOrphans(keeping: store)
+        }
         seedFromDirectory()
         recomputeMissingSecrets()
         logs.minimumLevel = store.settings.logLevel
@@ -351,6 +406,7 @@ final class AppModel {
             if status?.engine.isRunning == true || status?.engine == .starting {
                 desiredOn = true
                 logs.app(.info, "reattached to a running helper")
+                await controlEngine.reconcilePendingRuntimeIfNeeded()
             }
         } catch {
             logs.app(.warning, "helper not reachable at launch: \(error.localizedDescription)")
@@ -441,16 +497,24 @@ final class AppModel {
 
     func reconnect(_ tunnelID: UUID) {
         guard client.isConnected else { return }
-        logs.app(.info, "reconnect requested for \(store.tunnel(id: tunnelID)?.name ?? "?")")
         Task {
-            do {
-                let result = try await client.reconnect(tunnelID: tunnelID)
-                if !result.ok, let error = result.error {
-                    logs.app(.warning, "reconnect: \(error)")
-                }
-            } catch {
-                logs.app(.error, "reconnect failed: \(error.localizedDescription)")
+            let result = await reconnectAsync(tunnelID)
+            if !result.ok, let error = result.error {
+                logs.app(.warning, "reconnect: \(error)")
             }
+        }
+    }
+
+    func reconnectAsync(_ tunnelID: UUID) async -> ApplyResult {
+        guard client.isConnected else {
+            return .failure(.notRunning)
+        }
+        logs.app(.info, "reconnect requested for \(store.tunnel(id: tunnelID)?.name ?? "?")")
+        do {
+            return try await client.reconnect(tunnelID: tunnelID)
+        } catch {
+            logs.app(.error, "reconnect failed: \(error.localizedDescription)")
+            return .failure(.internalError(message: error.localizedDescription))
         }
     }
 
@@ -644,7 +708,14 @@ final class AppModel {
         if new.resolverOverride != old?.resolverOverride {
             logResolverOverride(new.resolverOverride, previous: old?.resolverOverride)
         }
-        if !new.engine.isRunning { clearTraffic() }
+        if !new.engine.isRunning {
+            let keepLatency: Bool
+            switch new.engine {
+            case .stopped, .starting: keepLatency = desiredOn && transition != .stopping
+            case .running, .failed: keepLatency = false
+            }
+            clearTraffic(keepLatency: keepLatency)
+        }
         if case .starting = transition, globalState != .starting {
             startingTimeoutTask?.cancel()
             setTransition(nil)
@@ -719,19 +790,34 @@ final class AppModel {
     private func handleTraffic(_ snapshot: TrafficSnapshot) {
         guard desiredOn, status?.engine.isRunning == true else { return }
         traffic = snapshot
+        if cachedLatency != snapshot.latency {
+            cachedLatency = snapshot.latency
+        }
+        if cachedGroupStates != snapshot.groups {
+            cachedGroupStates = snapshot.groups
+        }
         recordExitsSample(snapshot)
         trafficStaleTask?.cancel()
         trafficStaleTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(TrafficFormat.staleAfter))
             guard let self, !Task.isCancelled else { return }
-            traffic = nil
+            clearTraffic()
         }
     }
 
-    private func clearTraffic() {
+    private func clearTraffic(keepLatency: Bool = false) {
         trafficStaleTask?.cancel()
         trafficStaleTask = nil
         traffic = nil
+        if !cachedGroupStates.isEmpty {
+            cachedGroupStates = [:]
+        }
+        if !keepLatency {
+            if !cachedLatency.isEmpty {
+                cachedLatency = [:]
+            }
+            clearAllProbes()
+        }
     }
 
     /// F12: the daemon's hold on the system resolver, as it changes.
@@ -781,6 +867,16 @@ final class AppModel {
         var changed = store
         mutate(&changed)
         guard changed != store else { return }
+        do { try changed.validateMembership() } catch {
+            logs.app(.error, "store edit rejected: \(error)")
+            return
+        }
+        if let undo = listRouteUndo,
+            changed.list(id: undo.listID)?.target != store.list(id: undo.listID)?.target
+        {
+            listUndoTask?.cancel()
+            listRouteUndo = nil
+        }
         let tunnelsChanged = changed.tunnels != store.tunnels
         store = changed
         if !persistenceDisabled {
@@ -789,6 +885,19 @@ final class AppModel {
         if tunnelsChanged { recomputeMissingSecrets() }
         logs.minimumLevel = changed.settings.logLevel
         secretsChanged()
+    }
+
+    func persistControlStore() async throws {
+        guard !persistenceDisabled else {
+            throw ControlError(.internal, "store persistence is disabled")
+        }
+        // A GUI edit may run while the repository actor writes. Persist its newer value
+        // too, before deleting the journal; never replace the in-memory store after await.
+        while true {
+            let snapshot = store
+            try await repository.write(snapshot)
+            if snapshot == store { return }
+        }
     }
 
     /// Call after Keychain writes too: they change the plan without touching the store.
@@ -808,12 +917,12 @@ final class AppModel {
         let override = resolverOverrideAddress
         // The daemon's own override flipping `Global/DNS` to the TUN address is not a change.
         if let applied = appliedSystemDNS,
-            snapshot.effectiveServers(override: override)
-                == applied.effectiveServers(override: override),
-            snapshot.router == applied.router
+            !snapshot.requiresApply(
+                after: applied, override: override, directDNS: store.settings.directDNS)
         {
             return
         }
+        if appliedSystemDNS != nil { lastNetworkChange = Date() }
         logs.app(
             .info,
             "system DNS changed: \(snapshot.effectiveServers(override: override).joined(separator: ", ")) (gateway \(snapshot.router ?? "none"))"
@@ -839,8 +948,82 @@ final class AppModel {
         return lastApplyError
     }
 
+    func applyControlAndAwait(
+        expectedPlanHash: String?, tunnelID: UUID?, waitSeconds: Int
+    ) async -> ControlApplyOutcome {
+        guard desiredOn else { return .off }
+        guard client.isConnected else { return .failed(message: "helper not connected") }
+        applyTask?.cancel()
+        applyTask = nil
+        await applyNow(interactive: false)
+        if let error = lastApplyError {
+            return .failed(message: error)
+        }
+        let targetHash = expectedPlanHash ?? lastPlan?.planHash
+        let needsTunnelConnect =
+            tunnelID.flatMap { store.tunnel(id: $0) }.map { $0.isEnabled && $0.kind.hasProcess }
+            ?? false
+        let deadline = Date().addingTimeInterval(TimeInterval(max(0, waitSeconds)))
+        while true {
+            if let fresh = try? await client.getStatus() {
+                handleStatus(fresh)
+            }
+            if case .failed(let reason) = status?.engine {
+                return .failed(message: "routing engine failed: \(reason)")
+            }
+            let planSynced =
+                (targetHash == nil || status?.planHash == targetHash)
+                && (status?.engine.isRunning == true)
+            if planSynced {
+                if !needsTunnelConnect {
+                    return .connected(planHash: status?.planHash)
+                }
+                if let tid = tunnelID {
+                    switch tunnelState(tid) {
+                    case .connected:
+                        return .connected(planHash: status?.planHash)
+                    case .failed(let reason, true):
+                        return .failed(message: "tunnel failed: \(reason)")
+                    default:
+                        break
+                    }
+                }
+            }
+            if Date() >= deadline {
+                let tState = tunnelID.flatMap { tunnelState($0) }.map { "\($0)" }
+                return .pending(
+                    planHash: status?.planHash, tunnelState: tState,
+                    reason: "timed out after \(waitSeconds)s waiting for runtime convergence")
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+        }
+    }
+
+    func areSecretsAccessible(for tunnelID: UUID) -> Bool {
+        guard let tunnel = store.tunnel(id: tunnelID), !missingSecrets.contains(tunnelID) else {
+            return false
+        }
+        do {
+            guard try secrets.read(SecretKey.required(for: tunnel)) != nil else { return false }
+            if case .openVPN(let meta) = tunnel.kind {
+                if meta.needsCredentials, try secrets.read(.credentials(tunnelID)) == nil {
+                    return false
+                }
+                if meta.needsKeyPassphrase, try secrets.read(.keyPassphrase(tunnelID)) == nil {
+                    return false
+                }
+            }
+            if case .wireGuard = tunnel.kind {
+                _ = try secrets.read(.presharedKey(tunnelID))
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
     /// Store → plan → `apply` (docs/design/00-architecture.md, "Runtime plan").
-    func applyNow() async {
+    func applyNow(interactive: Bool = true) async {
         guard desiredOn, client.isConnected else { return }
         let planSecrets: PlanSecrets
         do {
@@ -848,7 +1031,10 @@ final class AppModel {
         } catch {
             lastApplyError = "cannot read secrets: \(error)"
             logs.app(.error, "cannot read secrets: \(error)")
-            Alerts.show(title: "Keychain error", message: "Cannot read tunnel secrets: \(error)")
+            if interactive {
+                Alerts.show(
+                    title: "Keychain error", message: "Cannot read tunnel secrets: \(error)")
+            }
             return
         }
         let hosts = HostResolver.serverHosts(in: store)
@@ -856,12 +1042,10 @@ final class AppModel {
         for host in hosts where resolved[host] == nil {
             logs.app(
                 .warning,
-                "cannot resolve \(host): its OpenVPN server is matched by name only, and a "
-                    + "WireGuard peer left as a name resolves through dns-direct")
+                "cannot resolve \(host): matching the external server by name only")
         }
         let systemDNS = SystemDNS.snapshot()
         let override = resolverOverrideAddress
-        appliedSystemDNS = systemDNS
         for resolver in systemDNS.unroutable(override: override) {
             logs.app(
                 .warning,
@@ -880,6 +1064,7 @@ final class AppModel {
             }
         }
         lastPlan = result.plan
+        lastPlanStore = store
         let openVPN = result.plan.openVPN.count
         let native = result.routedTunnels.count - openVPN
         logs.app(
@@ -888,19 +1073,24 @@ final class AppModel {
         )
         do {
             let reply = try await client.apply(result.plan)
+            // A rejected plan must not suppress a retry of the same DHCP update.
+            if reply.ok { appliedSystemDNS = systemDNS }
             lastApplyError = reply.ok ? nil : reply.error.map { "\($0)" } ?? "apply failed"
             if !reply.ok, let error = reply.error {
-                handleApplyError(error)
+                handleApplyError(error, interactive: interactive)
             }
         } catch {
             lastApplyError = error.localizedDescription
             logs.app(.error, "apply failed: \(error.localizedDescription)")
-            reportHelperError(error)
+            if interactive {
+                reportHelperError(error)
+            }
         }
     }
 
-    private func handleApplyError(_ error: DaemonError) {
+    private func handleApplyError(_ error: DaemonError, interactive: Bool = true) {
         logs.app(.error, "apply rejected: \(error)")
+        guard interactive else { return }
         switch error {
         case .configInvalid(let output):
             let first = output.split(separator: "\n").first.map(String.init) ?? "unknown error"
@@ -1038,7 +1228,7 @@ final class AppModel {
         }
     }
 
-    private func buildPlanForDiagnostics() -> RuntimePlan? {
+    func buildPlanForDiagnostics() -> RuntimePlan? {
         guard let planSecrets = try? PlanSecrets.load(for: store, from: secrets) else { return nil }
         return RuntimePlanBuilder.build(
             store: store, secrets: planSecrets, bundlePath: bundlePath,

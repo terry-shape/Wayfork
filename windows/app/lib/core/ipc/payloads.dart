@@ -808,6 +808,7 @@ final class TrafficSnapshot {
     required this.interval,
     required Map<String, TrafficCounters> tunnels,
     required this.direct,
+    Map<String, TrafficCounters>? rules,
     Map<String, LatencySample> latency = const {},
     List<RecentHost> recentHosts = const [],
     Map<String, GroupState> groups = const {},
@@ -815,6 +816,7 @@ final class TrafficSnapshot {
     List<FailedHost> failedHosts = const [],
     Map<String, ExitStats> exits = const {},
   }) : tunnels = Map.unmodifiable(tunnels),
+       rules = rules == null ? null : Map.unmodifiable(rules),
        latency = Map.unmodifiable(latency),
        recentHosts = List.unmodifiable(recentHosts),
        groups = Map.unmodifiable(groups),
@@ -830,6 +832,12 @@ final class TrafficSnapshot {
               MapEntry(key, TrafficCounters.fromJson(_map(value, key))),
         ),
         direct: TrafficCounters.fromJson(_map(json['direct'], 'direct')),
+        rules: json['rules'] == null
+            ? null
+            : _objectMap(json['rules'], 'rules').map(
+                (key, value) =>
+                    MapEntry(key, TrafficCounters.fromJson(_map(value, key))),
+              ),
         latency: json['latency'] == null
             ? const {}
             : _objectMap(json['latency'], 'latency').map(
@@ -868,6 +876,11 @@ final class TrafficSnapshot {
   final Map<String, TrafficCounters> tunnels;
   final TrafficCounters direct;
 
+  /// F24: per-rule counters keyed by lowercase rule UUID. Null means an older
+  /// service without per-rule traffic; an empty map is a supported sample with
+  /// no attributed rule traffic yet.
+  final Map<String, TrafficCounters>? rules;
+
   /// F14: latency probes by tunnel id; only tunnels the prober has looked at.
   final Map<String, LatencySample> latency;
 
@@ -891,11 +904,19 @@ final class TrafficSnapshot {
   TrafficCounters countersForTunnel(String id) =>
       tunnels[id] ?? TrafficCounters.zero;
 
+  TrafficCounters? countersForRule(String id) {
+    final map = rules;
+    if (map == null) return null;
+    return map[id.toLowerCase()] ?? TrafficCounters.zero;
+  }
+
   Map<String, Object?> toJson() => {
     'sampledAt': JsonCoding.encodeDate(sampledAt),
     'interval': interval,
     'tunnels': tunnels.map((key, value) => MapEntry(key, value.toJson())),
     'direct': direct.toJson(),
+    if (rules != null)
+      'rules': rules!.map((key, value) => MapEntry(key, value.toJson())),
     'latency': latency.map((key, value) => MapEntry(key, value.toJson())),
     'recentHosts': recentHosts.map((host) => host.toJson()).toList(),
     'groups': groups.map((key, value) => MapEntry(key, value.toJson())),
@@ -914,6 +935,13 @@ final class TrafficSnapshot {
         other.tunnels,
       ) &&
       direct == other.direct &&
+      (rules == null
+          ? other.rules == null
+          : other.rules != null &&
+                const MapEquality<String, TrafficCounters>().equals(
+                  rules,
+                  other.rules,
+                )) &&
       const MapEquality<String, LatencySample>().equals(
         latency,
         other.latency,
@@ -929,6 +957,9 @@ final class TrafficSnapshot {
     interval,
     const MapEquality<String, TrafficCounters>().hash(tunnels),
     direct,
+    rules == null
+        ? null
+        : const MapEquality<String, TrafficCounters>().hash(rules),
     const MapEquality<String, LatencySample>().hash(latency),
     const ListEquality<RecentHost>().hash(recentHosts),
     const MapEquality<String, GroupState>().hash(groups),
@@ -948,8 +979,98 @@ abstract final class LatencyProbe {
   static const timeout = Duration(
     seconds: SingBoxConstants.probeTimeoutSeconds,
   );
+  static const onDemandTimeout = Duration(
+    seconds: SingBoxConstants.onDemandProbeTimeoutSeconds,
+  );
   static const historyLength = SingBoxConstants.probeHistoryLength;
   static const failureThreshold = SingBoxConstants.probeFailureThreshold;
+}
+
+/// Request for an on-demand HTTPS delay probe through `exitTag` (F14 / L2).
+final class ProbeRequest {
+  const ProbeRequest({required this.host, required this.exitTag});
+
+  factory ProbeRequest.fromJson(Map<String, Object?> json) => ProbeRequest(
+    host: _string(json, 'host'),
+    exitTag: _string(json, 'exitTag'),
+  );
+
+  final String host;
+  final String exitTag;
+
+  Map<String, Object?> toJson() => {'host': host, 'exitTag': exitTag};
+
+  @override
+  bool operator ==(Object other) =>
+      other is ProbeRequest && host == other.host && exitTag == other.exitTag;
+
+  @override
+  int get hashCode => Object.hash(host, exitTag);
+}
+
+/// Failure kinds returned by `ProbeResult`.
+enum ProbeErrorKind {
+  invalidHost('invalidHost'),
+  invalidExit('invalidExit'),
+  notRunning('notRunning'),
+  busy('busy'),
+  timeout('timeout'),
+  failed('failed');
+
+  const ProbeErrorKind(this.jsonValue);
+  final String jsonValue;
+
+  static ProbeErrorKind? fromJson(Object? value) {
+    if (value is! String) return null;
+    for (final kind in values) {
+      if (kind.jsonValue == value) return kind;
+    }
+    return ProbeErrorKind.failed;
+  }
+}
+
+/// Reply from `ServiceMethod.probe`.
+final class ProbeResult {
+  const ProbeResult({
+    required this.ok,
+    this.milliseconds,
+    this.activeMember,
+    this.error,
+    this.message,
+  });
+
+  const ProbeResult.success({required int milliseconds, String? activeMember})
+    : this(ok: true, milliseconds: milliseconds, activeMember: activeMember);
+
+  const ProbeResult.failure(ProbeErrorKind error, {String? message})
+    : this(ok: false, error: error, message: message);
+
+  factory ProbeResult.fromJson(Map<String, Object?> json) {
+    final member = _optionalString(json, 'activeMember');
+    final message = _optionalString(json, 'message');
+    return ProbeResult(
+      ok: _bool(json, 'ok'),
+      milliseconds: json['milliseconds'] as int?,
+      activeMember: member == null || member.isEmpty ? null : member,
+      error: ProbeErrorKind.fromJson(json['error']),
+      message: message == null || message.isEmpty ? null : message,
+    );
+  }
+
+  final bool ok;
+  final int? milliseconds;
+  final String? activeMember;
+  final ProbeErrorKind? error;
+  final String? message;
+
+  Map<String, Object?> toJson() => {
+    'ok': ok,
+    if (milliseconds != null) 'milliseconds': milliseconds,
+    if (activeMember != null && activeMember!.isNotEmpty)
+      'activeMember': activeMember,
+    if (error != null) 'error': error!.jsonValue,
+    if (message != null && message!.isNotEmpty) 'message': message,
+  };
 }
 
 /// What the service's prober knows about one tunnel (F14).
@@ -1128,6 +1249,7 @@ final class FailedHost {
     this.processPath,
     required this.exit,
     required this.reason,
+    this.stage,
     this.count = 1,
     required this.lastSeen,
   });
@@ -1137,6 +1259,7 @@ final class FailedHost {
     processPath: _optionalString(json, 'processPath'),
     exit: _string(json, 'exit'),
     reason: FailureReason.fromJson(_map(json['reason'], 'reason')),
+    stage: _optionalString(json, 'stage'),
     count: _int(json, 'count'),
     lastSeen: _date(json, 'lastSeen'),
   );
@@ -1150,6 +1273,9 @@ final class FailedHost {
   /// "direct", the tunnel or group id, or "" for a blocked lookup.
   final String exit;
   final FailureReason reason;
+
+  /// Best evidence from the latest attempt. Older services omit this field.
+  final String? stage;
   final int count;
   final DateTime lastSeen;
 
@@ -1161,6 +1287,7 @@ final class FailedHost {
     if (processPath != null) 'processPath': processPath,
     'exit': exit,
     'reason': reason.toJson(),
+    if (stage != null) 'stage': stage,
     'count': count,
     'lastSeen': JsonCoding.encodeDate(lastSeen),
   };
@@ -1172,11 +1299,12 @@ final class FailedHost {
       processPath == other.processPath &&
       exit == other.exit &&
       reason == other.reason &&
+      stage == other.stage &&
       count == other.count &&
       lastSeen == other.lastSeen;
   @override
   int get hashCode =>
-      Object.hash(host, processPath, exit, reason, count, lastSeen);
+      Object.hash(host, processPath, exit, reason, stage, count, lastSeen);
 }
 
 /// Connection counters for one exit since Turn On (F20), fed by the same

@@ -217,8 +217,6 @@ abstract final class SingBoxConfigGenerator {
           (group) => group.isEnabled && group.members.any(routedIDs.contains),
         )
         .toList();
-    final activeRules = RuleValidator.activeRules(store);
-    final exceptions = RuleValidator.activeExceptions(store);
     final wantedDefault = store.effectiveDefaultTunnel;
     final defaultTunnel = wantedDefault == null
         ? null
@@ -235,6 +233,28 @@ abstract final class SingBoxConfigGenerator {
       null => null,
     };
 
+    final rows =
+        RuleValidator.resolvedRules(
+              store,
+              routedExitIDs: {
+                ...routedIDs,
+                ...routedGroups.map((group) => group.id),
+              },
+            )
+            .where(
+              (row) =>
+                  RuleSetGenerator.renderRow(
+                    row.rule,
+                    platform: input.platform,
+                  ) !=
+                  null,
+            )
+            .toList();
+    final ruleFiles = RuleSetGenerator.generateRows(
+      rows,
+      platform: input.platform,
+    );
+
     final dnsServers = <Map<String, Object?>>[
       directDNSServer(
         store.settings.directDNS,
@@ -250,9 +270,30 @@ abstract final class SingBoxConfigGenerator {
       {'action': 'sniff'},
       {'protocol': 'dns', 'action': 'hijack-dns'},
     ];
-    // F17: one `mixed` inbound per enabled local proxy port, and a rule that
-    // sends whatever came in through it to that exit before any domain rule,
-    // exception or block list can redirect it.
+    // Peer DNS must work while WireGuard is down. Resolve destinations through
+    // their exit before routing, including local proxies and WireGuard groups.
+    final wireGuard = routed.where((tunnel) => tunnel.kind.wireGuard != null);
+    final wireGuardIDs = wireGuard.map((tunnel) => tunnel.id).toSet();
+    final wireGuardGroups = routedGroups.where(
+      (group) => group.members.any(wireGuardIDs.contains),
+    );
+    final resolveExits = {
+      for (final tunnel in wireGuard) tunnel.outboundTag,
+      for (final group in wireGuardGroups) group.outboundTag,
+    };
+    void appendRoute(Map<String, Object?> match, String tag) {
+      if (resolveExits.contains(tag)) {
+        routeRules.add({
+          ...match,
+          'action': 'resolve',
+          'server': 'dns-$tag',
+          'strategy': 'ipv4_only',
+        });
+      }
+      routeRules.add({...match, 'outbound': tag});
+    }
+
+    // F17: local proxy ports take precedence over exceptions and block lists.
     final proxyInbounds = <Map<String, Object?>>[];
     final proxyExits = <(String, LocalProxy?)>[
       for (final tunnel in routed) (tunnel.outboundTag, tunnel.localProxy),
@@ -262,10 +303,9 @@ abstract final class SingBoxConfigGenerator {
       if (proxy == null || !proxy.isEnabled) continue;
       final tag = LocalProxy.inboundTag(outboundTag);
       proxyInbounds.add(mixedInbound(tag: tag, port: proxy.port));
-      routeRules.add({
+      appendRoute({
         'inbound': [tag],
-        'outbound': outboundTag,
-      });
+      }, outboundTag);
     }
     if (input.systemDNSServers.isNotEmpty) {
       // Refuse cached DDR upgrades before any rule can route them elsewhere.
@@ -291,7 +331,7 @@ abstract final class SingBoxConfigGenerator {
     final serverRule = serverRouteRule(servers);
     if (serverRule != null) routeRules.add(serverRule);
     routeRules.add({
-      'rule_set': [RuleSetGenerator.directTag, RuleSetGenerator.directIPTag],
+      'rule_set': [RuleSetGenerator.directTag],
       'outbound': 'direct',
     });
     final ruleSetRefs = <Map<String, Object?>>[
@@ -299,34 +339,19 @@ abstract final class SingBoxConfigGenerator {
         tag: RuleSetGenerator.directTag,
         path: RuleSetGenerator.directFileName,
       ),
-      localRuleSet(
-        tag: RuleSetGenerator.directIPTag,
-        path: RuleSetGenerator.directIPFileName,
-      ),
     ];
-    // F23: Direct rules narrowed to one transport, right behind the
-    // both-network ones.
-    for (final network in RuleNetwork.values.where(
-      (network) =>
-          RuleSetGenerator.renderNarrowed(
-            exceptions,
-            network,
-            platform: input.platform,
-          ) !=
-          null,
-    )) {
-      routeRules.add({
-        'rule_set': [RuleSetGenerator.directNarrowedTag(network)],
-        'network': [network.jsonValue],
-        'outbound': 'direct',
-      });
-      ruleSetRefs.add(
-        localRuleSet(
-          tag: RuleSetGenerator.directNarrowedTag(network),
-          path: RuleSetGenerator.directNarrowedFileName(network),
-        ),
-      );
+    void appendRows(Iterable<ResolvedRule> selected) {
+      for (final row in selected) {
+        appendRoute({
+          'rule_set': [row.tag],
+          if (row.rule.network != null)
+            'network': [row.rule.network!.jsonValue],
+        }, row.outboundTag);
+        ruleSetRefs.add(localRuleSet(tag: row.tag, path: row.fileName));
+      }
     }
+
+    appendRows(rows.where((row) => row.isException));
     // F18: listed names are rejected after the exceptions and before every
     // tunnel rule-set, so the list wins whichever tunnel a rule would send
     // them to.
@@ -343,33 +368,6 @@ abstract final class SingBoxConfigGenerator {
         'path': blockList.path,
       });
     }
-    // F23: narrowed tunnel and group rules go in here, after the block list
-    // and before the both-network rules, so they win over them whatever the
-    // section order.
-    final narrowedInsertIndex = routeRules.length;
-    final narrowedRouteRules = <Map<String, Object?>>[];
-    void addNarrowed(RoutedExit exit) {
-      for (final network in RuleNetwork.values) {
-        final text = RuleSetGenerator.renderNarrowed(
-          activeRules[exit.id] ?? const [],
-          network,
-          platform: input.platform,
-        );
-        if (text == null) continue;
-        narrowedRouteRules.add({
-          'rule_set': [exit.narrowedRuleSetTag(network)],
-          'network': [network.jsonValue],
-          'outbound': exit.outboundTag,
-        });
-        ruleSetRefs.add(
-          localRuleSet(
-            tag: exit.narrowedRuleSetTag(network),
-            path: exit.narrowedRuleSetFileName(network),
-          ),
-        );
-      }
-    }
-
     for (final tunnel in routed) {
       switch (tunnel.kind) {
         case TunnelKindOpenVPN(:final meta):
@@ -405,12 +403,7 @@ abstract final class SingBoxConfigGenerator {
           final keys = input.wireGuardKeys[tunnel.id];
           if (keys != null) {
             endpoints.add(
-              wireGuardEndpoint(
-                meta,
-                tag: tunnel.outboundTag,
-                secrets: keys,
-                resolved: input.resolvedServerAddresses,
-              ),
+              wireGuardEndpoint(meta, tag: tunnel.outboundTag, secrets: keys),
             );
           }
         case TunnelKindShadowsocks(:final meta):
@@ -438,17 +431,6 @@ abstract final class SingBoxConfigGenerator {
             ),
           );
       }
-      routeRules.add({
-        'rule_set': [tunnel.ruleSetTag, tunnel.ipRuleSetTag],
-        'outbound': tunnel.outboundTag,
-      });
-      ruleSetRefs.add(
-        localRuleSet(tag: tunnel.ruleSetTag, path: tunnel.ruleSetFileName),
-      );
-      ruleSetRefs.add(
-        localRuleSet(tag: tunnel.ipRuleSetTag, path: tunnel.ipRuleSetFileName),
-      );
-      addNarrowed(RoutedExit.tunnel(tunnel));
     }
     for (final group in routedGroups) {
       final members = group.members
@@ -477,26 +459,27 @@ abstract final class SingBoxConfigGenerator {
             'interrupt_exist_connections': false,
           });
       }
-      routeRules.add({
-        'rule_set': [group.ruleSetTag, group.ipRuleSetTag],
-        'outbound': group.outboundTag,
-      });
-      ruleSetRefs.add(
-        localRuleSet(tag: group.ruleSetTag, path: group.ruleSetFileName),
-      );
-      ruleSetRefs.add(
-        localRuleSet(tag: group.ipRuleSetTag, path: group.ipRuleSetFileName),
-      );
-      addNarrowed(RoutedExit.group(group));
     }
-    routeRules.insertAll(narrowedInsertIndex, narrowedRouteRules);
+    for (final group in wireGuardGroups) {
+      if (group.id == defaultExit?.id) continue;
+      dnsServers.add({
+        'type': 'tls',
+        'tag': 'dns-${group.outboundTag}',
+        'server': defaultTunnelDoTServer,
+        'detour': group.outboundTag,
+      });
+    }
+    appendRows(rows.where((row) => !row.isException));
     routeRules.add({'ip_is_private': true, 'outbound': 'direct'});
 
     // Tunnel IP rules inside LAN ranges must enter the TUN. Direct IP rules do
     // not need carving because either path is already direct.
     final carved = <IPv4Prefix>[];
     for (final tunnel in routed) {
-      for (final rule in activeRules[tunnel.id] ?? const []) {
+      for (final row in rows.where(
+        (row) => row.target == RuleTargetTunnel(tunnel.id),
+      )) {
+        final rule = row.rule;
         if (!rule.isIP) continue;
         final prefix = IPv4Prefix.parse(rule.pattern);
         if (prefix != null) carved.add(prefix);
@@ -534,19 +517,13 @@ abstract final class SingBoxConfigGenerator {
     if (directDNSHosts.isNotEmpty) {
       dnsRules.add({'domain': directDNSHosts, 'server': 'dns-direct'});
     }
-    if (blockList != null) {
-      dnsRules.add(blockList.dns);
+    for (final row in rows.where(
+      (row) => row.isException && !row.rule.isApp && !row.rule.isIP,
+    )) {
+      dnsRules.add({'rule_set': row.tag, 'server': 'dns-direct'});
     }
-    if (routed.isNotEmpty) {
-      dnsRules.add({
-        'rule_set': [
-          ...routed.map((tunnel) => tunnel.ruleSetTag),
-          ...routedGroups.map((group) => group.ruleSetTag),
-        ],
-        'query_type': ['A', 'AAAA'],
-        'server': 'fakeip',
-      });
-    }
+    if (blockList != null) dnsRules.add(blockList.dns);
+    final orderedDNSIndex = dnsRules.length;
 
     var dnsFinal = 'dns-direct';
     if (defaultExit != null) {
@@ -567,6 +544,23 @@ abstract final class SingBoxConfigGenerator {
       dnsFinal = tag;
     }
 
+    final orderedDNS = <Map<String, Object?>>[];
+    for (final row in rows.where(
+      (row) => !row.isException && !row.rule.isApp && !row.rule.isIP,
+    )) {
+      if (row.target is RuleTargetDirect) {
+        orderedDNS.add({'rule_set': row.tag, 'server': 'dns-direct'});
+      } else {
+        orderedDNS.add({
+          'rule_set': row.tag,
+          'query_type': ['A', 'AAAA'],
+          'server': 'fakeip',
+        });
+        orderedDNS.add({'rule_set': row.tag, 'server': dnsFinal});
+      }
+    }
+    dnsRules.insertAll(orderedDNSIndex, orderedDNS);
+
     final dns = <String, Object?>{
       'servers': dnsServers,
       'rules': dnsRules,
@@ -574,7 +568,6 @@ abstract final class SingBoxConfigGenerator {
       // The TUN and tunnels are IPv4-only; suppressing AAAA avoids unusable
       // IPv6 answers after the TUN owns the IPv6 default route.
       'strategy': 'ipv4_only',
-      'independent_cache': true,
       // Real-answer name mappings keep unsniffable flows to Direct exceptions
       // out of the default tunnel; without one they only let a poisoned ISP
       // answer mislabel raw-IP flows (H4, docs/design/03-routing.md).
@@ -610,15 +603,7 @@ abstract final class SingBoxConfigGenerator {
 
     return SingBoxOutput(
       config: '${JsonText.render(config)}\n',
-      ruleSets: RuleSetGenerator.generateForExits(
-        exits: [
-          ...routed.map(RoutedExit.tunnel),
-          ...routedGroups.map(RoutedExit.group),
-        ],
-        activeRules: activeRules,
-        exceptions: exceptions,
-        platform: input.platform,
-      ),
+      ruleSets: ruleFiles,
       routedTunnels: routed,
       routedGroups: routedGroups,
       defaultTunnel: defaultTunnel,
@@ -753,26 +738,10 @@ abstract final class SingBoxConfigGenerator {
     WireGuardMeta meta, {
     required String tag,
     required WireGuardSecrets secrets,
-    Map<String, List<String>> resolved = const {},
   }) {
-    var everyPeerIsLiteral = true;
     final peers = meta.peers.map((peer) {
-      String address;
-      if (_isIPv4Literal(peer.host)) {
-        address = peer.host;
-      } else {
-        final resolvedAddresses =
-            resolved[peer.host] ?? resolved[peer.host.toLowerCase()];
-        final first = resolvedAddresses?.firstOrNull;
-        if (first != null && _isIPv4Literal(first)) {
-          address = first;
-        } else {
-          address = peer.host;
-          everyPeerIsLiteral = false;
-        }
-      }
       return <String, Object?>{
-        'address': address,
+        'address': peer.host,
         'port': peer.port,
         'public_key': peer.publicKey,
         if (peer.hasPresharedKey && secrets.presharedKey != null)
@@ -789,9 +758,11 @@ abstract final class SingBoxConfigGenerator {
       if (meta.mtu != null) 'mtu': meta.mtu,
       'address': meta.addresses,
       'private_key': secrets.privateKey,
-      'domain_resolver': everyPeerIsLiteral
-          ? {'server': 'dns-$tag', 'strategy': 'ipv4_only'}
-          : 'dns-direct',
+      'domain_resolver': {
+        'server': 'dns-direct',
+        'strategy': 'ipv4_only',
+        'disable_cache': true,
+      },
       'peers': peers,
     };
   }

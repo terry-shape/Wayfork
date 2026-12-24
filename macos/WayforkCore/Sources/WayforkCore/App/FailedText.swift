@@ -3,6 +3,26 @@ import Foundation
 /// Strings of the *Can't reach* pane and the popover line (F19, docs/design/02-ux.md,
 /// "Can't reach").
 public enum FailedText {
+    /// A fixed vocabulary keeps error details and destination addresses out of summaries.
+    public static func summary(_ row: FailedHost, exitName: String? = nil) -> String {
+        let cause = reason(row.reason, exitName: exitName)
+        guard let stage = row.stage,
+            ["DNS", "TCP", "TLS", "Route", "UDP", "Target", "Tunnel"].contains(stage)
+        else { return cause }
+        if row.reason == .noAnswer { return "\(stage) timed out" }
+        if case .other(let message) = row.reason {
+            let text = message.lowercased()
+            if stage == "TLS" {
+                return text.contains("certificate") || text.contains("x509")
+                    ? "TLS certificate error" : "TLS handshake failed"
+            }
+            if stage == "Route" { return "No route to host" }
+            if stage == "DNS" { return "DNS lookup failed" }
+        }
+        if row.reason == .tunnelDown { return cause }
+        return "\(stage) · \(cause)"
+    }
+
     /// How far back the popover line looks.
     public static let recentWindow: TimeInterval = 300
 
@@ -54,13 +74,13 @@ public enum FailedText {
 
     /// The collapsed strip when nothing failed.
     public static func empty(since: Date?) -> String {
-        guard let since else { return "Every site your apps tried could be reached." }
-        return "Every site your apps tried since \(clock(since)) could be reached."
+        guard let since else { return "No failures recorded." }
+        return "No failures recorded since \(clock(since))."
     }
 
-    /// `Showing lines for cdn.example.net · 14 tries, all no answer · went direct`.
+    /// Only the most recent failure and route are known for an aggregated row.
     public static func showing(host: String, tries: Int, reason: String, via: String) -> String {
-        "Showing lines for \(host) · \(tries == 1 ? "1 try" : "\(tries) tries"), all \(reason) · went \(via)"
+        "Showing lines for \(host) · \(tries == 1 ? "1 try" : "\(tries) tries") · latest \(reason) via \(via)"
     }
 
     /// `3 sites can't be reached`.

@@ -6,7 +6,7 @@ by section; anything not mentioned here applies unchanged. Roadmap:
 written from the W2a spike results (§ Spike); each cites the spike rows it rests on.
 
 Pinned versions come from [scripts/versions.env](../../scripts/versions.env):
-sing-box **1.13.19**, OpenVPN **2.7.6**.
+sing-box **1.14.9**, OpenVPN **2.7.6**.
 
 ## Components and trust boundary
 
@@ -821,13 +821,18 @@ WM3c — the tray, the window lifecycle and the Win32 backends the model was wai
   (dead while a transition is in flight), the summary as a disabled line, *Repair
   Installation* only while the service needs it, *Open Wayfork… / Route a domain…*,
   a *Reconnect* submenu (*All Tunnels* plus every enabled **OpenVPN** tunnel — VLESS has no
-  process to restart), *Logs*, *Settings*, *Quit Wayfork*. `TrayController` pushes icon,
-  tooltip (`Wayfork — <summary>`, trimmed to the 127 units `szTip` holds) and menu only
-  when they changed, serialised because the backend is asynchronous and the model can
-  notify mid-push; a slow tick re-reads the taskbar theme, which the model cannot know
-  about. Left click toggles the window, right click pops the menu — on Windows
-  `tray_manager` reports both and pops nothing by itself. Quick add is a jump to the
-  Dashboard's field (WM3d), not a second dialog: a Win32 menu cannot hold a text box.
+  process to restart), *Logs*, *Settings*, *Quit Wayfork*. `TrayController` serialises
+  changes to the icon and tooltip (`Wayfork — <summary>`, trimmed to 127 UTF-16 units).
+  A slow tick re-reads the taskbar theme. Left click toggles the window. Right click
+  builds a snapshot with current latencies and reuses the native menu if unchanged.
+  The snapshot stays fixed until the popup closes so command IDs remain valid. Quick
+  add jumps to the Dashboard's field (WM3d).
+- **Native menu ownership.** `windows/app/windows/tray_manager.cmake` patches a build
+  copy of `tray_manager` 0.5.3. Each popup owns its children after a successful append.
+  Replacing the root or disposing the tray destroys the entire tree. A failed build
+  releases partial menus and the next click retries. Windows CI runs
+  `tool/tray_menu_stress.dart` against the plugin and checks the process USER count
+  across 100 replacements and disposal without starting the VPN.
 - **Window lifecycle.** `WindowController` over a `WindowBackend`: `setPreventClose(true)`
   turns the caption's ✕ into hide-to-tray, the tray click hides a window that is in front
   and *raises* one that is merely visible, and only Quit calls `destroy()`. Quit unwinds in
@@ -1301,6 +1306,228 @@ The port landed in three commits (Dart core d4ac090, Go service 9400543, Flutter
 - Widget tests scroll with `ensureVisible` where the Blocking section and the group
   rows pushed controls below the 600 px test window.
 
+## Named rule lists (WM22, F24)
+
+Design prepared 2026-11-07, approved for implementation 2026-11-08. Local Windows review boards:
+[W-lists](prototype/windows.html#W-lists),
+[tray](prototype/windows.html#W-lists-tray),
+[creation/search](prototype/windows.html#W-lists-new),
+[pins/context menus](prototype/windows.html#W-lists-pins),
+[feedback/migration](prototype/windows.html#W-lists-feedback).
+They translate accepted macOS [R1–R5](prototype/rule-lists.html#R1), using the existing
+Windows NavigationView, Fluent expanders/comboboxes, caption buttons and centred
+ContentDialog. Existing boards remain the pre-F24 reference. The maintainer authorized
+implementation after the concrete board handoff (2026-11-08, "делай roadmap"). Root
+implementation acceptance and the separate live/appearance gate remain in the roadmap.
+Execution and acceptance:
+[rule-lists roadmap, stage 5](../roadmap/rule-lists.md#5-windows-design-and-ui--wm22-part-2).
+
+- **Rules page:** Everything else has its own top line, sharing `defaultTunnelID` with
+  the existing Tunnels toggle. Purpose-list headers show expand/collapse, name/color,
+  count, current exit (group member/latency) and pause. Expanded rows keep the existing
+  match/network, enable, edit, note and warning controls. Drag headers/rows to reorder;
+  use header Move up/down or row Move to list as alternatives. Support Ctrl/Shift
+  multiselection and an end-of-order drop. New list inserts first; add stays inside its
+  chosen list. Remove empty per-exit sections rather than retaining a second hierarchy.
+- **Shared route combobox:** groups, tunnels (overflow into More), Direct, Same as
+  Everything else. Show group member and measured latency; keep unavailable exits
+  pickable with their warning. A follow-default binding displays Everything else and
+  the resolved exit, stays active at its row position and claims matches before lower
+  lists. Changing the default does not turn it into an explicit Direct exception.
+  Pause skips the entire list, including pins: later lists can match before the fallback.
+- **Pins and precedence:** inherited rows need no exit chip. Route this one via creates a
+  concrete override with an outlined pin chip; Use list route removes it. Moving a row
+  inherits its destination unless pinned; a pin survives both moving and list switches.
+  Explicit Direct rows/pins precede blocking, then other rows follow list order and row
+  order. A tunnel pin inside a Direct list stays in that latter tier. TCP/UDP narrowing
+  filters at the row's position; it never jumps a previous broad row. W-lists-pins shows
+  Discord's broad inherited row plus a pinned Direct UDP exception in one list.
+- **Tray:** retain tunnel cards and capped scrolling, add the separate Everything else
+  line and a compact Lists section using the same route mutation. Hide Lists below two
+  total lists; show at most six `showInMenu` lists. Overflow uses most recent user target
+  switch, UUID tie-break, then N more in Settings. This is local UI ordering, never routing
+  precedence. Header Show in tray persists visibility only; hidden lists still match.
+- **Editing and Undo:** each route selection is one store edit and one apply. The
+  ten-second Undo restores the previous binding only while it still owns that edit;
+  a newer edit/deletion invalidates it. Applying can reconnect the routing engine;
+  neither one apply nor per-row files promise disruption limited to this list.
+- **Creation/search/Recent:** ContentDialog has name, optional palette color, route and
+  a token field accepting domains, IP/subnets and apps; Choose App reuses the existing
+  running-app picker with Browse for an `.exe`. From Recent offers selectable rows.
+  Main Recent starts collapsed; its Add and quick add choose a list, initially the last
+  valid used list, else the first enabled; no lists opens creation. An equal pattern in
+  another list is not silently moved/updated. Search is flat, with list identity, resolved
+  binding and warnings naming the winning list/row. Partial overlap does not label the
+  whole broad row unreachable.
+- **Warnings/migration/import/delete:** disabled/missing/missing-secret exits are inert
+  and allow later matches; a runtime-down routed exit remains selected and fails.
+  An unavailable list target does not suppress a valid pin. G1 splits legacy transport
+  priority where needed and archives legacy duplicates only into paused Previously
+  inactive lists hidden from the tray, preserving row data/flags. Show the archived count
+  and review-before-enabling message; shadowed rows stay in normal buckets. Delete-list
+  confirms row count; exit deletion names affected lists/removed rows and keeps missing
+  target shells plus valid pins to other exits, without silently retargeting Direct.
+  Replace import preserves source order; merge appends by identity and previews earlier
+  local-list precedence. No new import mode or single-list sharing is introduced.
+
+**Implementation mapping (2026-11-08):** the existing Windows app opens/toggles the
+main window on tray activation; it has a native notification-area menu, not a separate
+Flutter flyout window. The compact W-lists-tray controls therefore live in Dashboard
+(`DashboardLists`, capped at six lists with capped scrolling), with matching native
+Lists → list → exit submenus. Native Undo works without opening the window. Both call
+`AppModel.setListTarget`; no new window lifecycle or source-rule service API was added.
+Rules uses the existing `RuleEditor` for pattern/match/network, notes and app paths.
+The New list ContentDialog has its own draft: tokens, app picker/drop and Recent do not
+write until Create. Shared-suffix Recent checkboxes represent one suffix token; removing
+that token clears all associated selections. Modal header actions wait for their flyout
+to close before pushing the dialog.
+
+`%LOCALAPPDATA%\Wayfork\rule-lists-ui.json` stores local last-used membership, expanded
+list IDs and target-switch timestamps; `showInMenu` stays in schema/export 4 as specified.
+The preference file has no credentials or routing precedence. It uses the existing
+store's temporary-file/flush/rename convention; malformed/missing UI preferences do not
+prevent routing-store load. Tests use in-memory preferences by default.
+
+Core schema/export 4 and ordered route/DNS behavior are shared contracts in
+[01](01-data-model.md#rule-lists-f24), [02](02-ux.md#rule-lists-f24) and
+[03](03-routing.md#rule-lists-f24). Windows uses the accepted Dart operations and sends
+the generated plan to Go; no source lists or rule-mutation control API enter the service.
+Stage-3 core tests, static prototype renders and stage-5 Flutter widget/model checks are
+separate evidence. No Windows installation, live routing or final native appearance
+acceptance is claimed here.
+
+**Split Workspace & per-rule traffic parity:** Rules adopts the Direction A Split Workspace
+from [prototype/rules-split.html](prototype/rules-split.html) inside the existing Fluent
+NavigationView (`minimumSize: 880 × 600`, `initialSize: 1040 × 720`). The left rail (~236 px)
+houses `Search or test site…`, `+` (`New list`), `Direct first`, draggable `Priority lists`
+(also accepting dragged rule rows from the right table), `Discovery` › `Recent sites`, and the
+pinned `Everything else` footer. The right pane shows the selected list's header, contextual
+paused/offline banner, aligned rule table with single-line per-rule traffic, popover/dialog
+notes (removing the permanent `TextBox` from every row), clickable pin chips,
+`Shadowed by <List> · Show →`, bottom quick-add bar (replaced by a bulk action bar when two or
+more rows are selected), `Recent sites` with split `+ <last list> | ▾` actions, and Search +
+pure `RuleTrace` verdicts. Shared `RuleListBadge`, `RuleRouteMenu`, `EverythingElseRow` and
+`ListRouteUndoBar` stay compatible with Dashboard and the native tray.
+
+In `windows/service`, `ClashConnection.RuleID()` parses sing-box's exact F24 route shape
+(`rule_set=rules-r-<uuid> => route(...)` with optional `network=tcp|udp`) and
+`TrafficAccumulator` tracks per-rule counters in `TrafficSnapshot.Rules`. On the wire, an
+absent `rules` field (`nil`) signals an older service (`—` in the UI), while an empty map
+(`{}`) signals a supported service with no attributed rule traffic yet (`0 B/s`). The Flutter
+Rules page isolates live traffic subscriptions to its traffic/rate cells so inline editing is
+not rebuilt on 1 s traffic ticks.
+
+## Full control through wayforkctl (F25)
+
+> Feature scope approved 2026-12-18 ([WM23](../ROADMAP-windows.md#wm23--full-control-through-wayforkctl-f25));
+> design status **approved 2026-12-20**. Common wire, catalog, state, and
+> safety contracts live in [09-wayforkctl.md](09-wayforkctl.md) and
+> [07-rule-testing.md](07-rule-testing.md).
+
+### 1. Per-user, per-session Flutter control named pipe
+
+- **Endpoint separation:** While running, the Flutter desktop app creates a deterministic
+  per-user, per-session named pipe `\\.\pipe\wayfork-app-<sid>-<sessionId>` (where `<sid>`
+  is the current user's SID string and `<sessionId>` is the active Windows Session ID from
+  `ProcessIdToSessionId`). This pipe is strictly separate from the `LocalSystem` service
+  pipe `\\.\pipe\wayfork`.
+- **Trust boundary preserved:** `wayfork-service.exe` never owns, reads, or writes
+  `store.json`, `secrets.dat` (CurrentUser DPAPI), or `control-pending.json`, and never
+  gains source-rule/list mutation endpoints. All source reads, DPAPI-backed operations,
+  counterfactual simulations, and guarded edits execute inside the user's Flutter process.
+
+### 2. Pipe security, transport, and app lifecycle
+
+- **DACL & remote rejection:** Created with `PIPE_REJECT_REMOTE_CLIENTS` and a restrictive
+  SDDL granting full control solely to the current user's SID (`D:P(A;;GA;;;<USER_SID>)`) —
+  no `AU` (Authenticated Users) and no `BA` (Built-in Administrators) cross-session grant.
+- **Peer attestation on every accept:** Before reading a request, the Flutter pipe server
+  calls `GetNamedPipeClientProcessId`, resolves `ProcessIdToSessionId`, opens the client
+  process token (`OpenProcessToken` + `TokenUser`), and drops any connection whose token
+  SID or Windows Session ID does not equal the app's own user SID and session ID.
+- **Framing, caps & timeouts:** Newline-delimited UTF-8 JSON, one request per connection
+  (mirrors macOS `control.sock`). Max request payload **64 KiB**; server request-read /
+  handshake timeout **5 s**; client response timeout accommodates bounded `--wait` (up to
+  **30 s** + short transport grace, clamped to the rollback deadline); paginated replies obey
+  the common byte/page cap ([09-wayforkctl.md](09-wayforkctl.md)).
+- **Single-instance & non-blocking teardown:** Secondary `wayfork.exe` launches hand off
+  to the running instance without stealing or deleting the active pipe. On app exit, the
+  listener cancels pending `ConnectNamedPipe` I/O immediately and closes handles without
+  blocking tray/window shutdown; on crash or restart, the app re-creates its pipe only after
+  finishing startup journal recovery.
+
+### 3. Dual-endpoint routing in Go `cmd/wayforkctl`
+
+Go `cmd/wayforkctl` routes commands explicitly by endpoint — never by fallback:
+
+| Endpoint | Routed commands | Compatibility & boundaries |
+|---|---|---|
+| **Flutter app pipe** (`\\.\pipe\wayfork-app-<sid>-<sessionId>`) | `help` (local catalog + `capabilities` handshake), `capabilities`, `doctor`, `status --json` / `status --app`, `connections` when passed F25 flags (`--app`, `--limit`, `--cursor`), `failed`, `lists *`, `rules *`, `tunnels *` (including `tunnels.retry` / `tunnels.retry-many`), `groups *`, `proxies *`, `routing *`, `blocking *`, `settings *`, `subscriptions *`, `backup *`, `diagnostics.export`, `changes.inspect`, `confirm <id>`, `revert <id>`, `ui.*`, `recovery.*` | Uses the F25 JSON envelope on stdout for both success and error. If the app pipe is missing/refusing, exits **3** (`APP_NOT_RUNNING`) with zero fallback to service writes. |
+| **Service pipe** (`\\.\pipe\wayfork`) | Legacy developer/service surface preserved verbatim: `info`, bare legacy `status` (service shape), `stop`, `apply`, legacy `reconnect <id>`, `watch`, `diagnostics`, `logs` (service tails via `collectDiagnostics`), bare legacy `connections`, `explain`, `plan` | Retains existing shapes, flags, exit codes, and `PipeSecurity` ACL (`AU` read-only vs `BA`/install-dir checks). **Hard safety rule:** `wayforkctl` **never** translates an unavailable Flutter app command into a raw service `apply` or `stop`. |
+
+### 4. Flutter pending journal & apply serialization
+
+- **Durable inverse before apply:** The Flutter app maintains `control-pending.json` under
+  `%LOCALAPPDATA%\Wayfork\` with the exact same lifecycle contract as macOS
+  ([09-wayforkctl.md](09-wayforkctl.md)). The inverse record is persisted and flushed to disk
+  **before** calling `AppModel` apply or `service.apply(plan)`.
+- **Single serialization queue:** CLI mutations, deadline reverts, explicit `confirm`/`revert`,
+  and GUI edits share one serialized mutation/apply queue inside `AppModel`. A concurrent
+  GUI edit while a CLI change is pending keeps the newer GUI change winning on field-level
+  inverse reconciliation (never blindly restoring an older snapshot).
+- **Service disconnect & app restart resilience:** Because `wayfork-service.exe` keeps
+  running the last applied plan across Flutter restarts, a restarted Flutter instance
+  **first** loads `control-pending.json`, runs durable leftover rollback locally on `store.json`
+  (preserving any corrupt-journal block `JOURNAL_CORRUPT`), and **only then** pushes the
+  reconciled `RuntimePlan` to the service pipe (if `desiredOn == true`). If the service pipe
+  drops mid-apply, the forward change remains recoverable via `changes.inspect` / `revert <id>`
+  or deadline expiry rather than reporting success.
+
+### 5. Unattended, lock-screen, and Windows platform deltas
+
+- **Logged-in but locked desktop:** Same-user background calls work over the per-session pipe
+  while the workstation is locked. If CurrentUser DPAPI decryption succeeds, credentialed
+  reads/tunnels work normally (Acceptance Case A). If DPAPI is unavailable or the user profile
+  is unloaded (`CREDENTIALS_UNAVAILABLE`), the app refuses silent writes/deletes and returns
+  `next.kind = "user_action"` naming the exact unlock/re-entry step (`FC-036`–`FC-039`).
+- **Absent tray app / missing service:** If the Flutter app is not running, `cmd/wayforkctl`
+  exits **3** (`APP_NOT_RUNNING`) and never implicitly launches `wayfork.exe`. If the app is
+  running but `wayfork-service` is missing, stopped, or version-mismatched, `recovery.status`
+  and connectivity writes return `SERVICE_UNAVAILABLE` / `VERSION_MISMATCH` with
+  `next.kind = "user_action"` pointing to `recovery.repair` (Installed apps → Modify →
+  Repair, `FC-012`) — zero UAC/MSI invocation.
+- **Platform capability & delta matrix:**
+  - **App rules & processes:** normalized `.exe` paths (case-insensitive matching on Windows;
+    no `.app` bundles; `applications.list` `FC-016` enumerates running user processes without
+    elevation bypass).
+  - **Transports & protocols:** `tunnels.import-link` / `replace-link` reject `type=xhttp`
+    on Windows (`PLATFORM_UNSUPPORTED`, `FC-030`/`FC-031`) until the Windows twin lands.
+  - **Welcome guide (F22/WM20, `FC-120`–`FC-129`):** `guide.*` operations (`FC-120`–`FC-127`)
+    return `PLATFORM_UNSUPPORTED` (`guide_not_implemented_on_windows`) until WM20 ships.
+    `FC-128` (site-pick transaction) and `FC-129` (browser try-it) have no guide UI on
+    Windows; callers compose `rules.add` + `routing.default-set` and perform the original
+    safe read in their own client.
+  - **Startup & notifications (`FC-101`, `FC-104`):** `RegistryLaunchAtLogin` reads/writes
+    `HKCU\...\Run` only and cannot observe Windows Settings Startup suppression (`effectiveState: "unknown"`
+    when externally suppressed); toast permission state is likewise reported as `"unknown"`
+    when not exposed by the OS API.
+  - **Retry (`FC-006`, `FC-007`):** `tunnels.retry-many IDS` accepts explicit tunnel IDs
+    (mirroring tray `reconnectAll` when all enabled OpenVPN IDs are supplied) and reports
+    per-ID outcomes (retrying enabled OpenVPN children while returning explicit per-ID
+    status for disabled or non-OpenVPN profiles; never silently skips, enables disabled
+    profiles, or restarts sing-box).
+
+### 6. Diagnostics raw-log privacy gate (`FC-091`, `FC-094`, `FC-118`, `FC-119`)
+
+- Today's Windows `DiagnosticsExporter.export` (and `wayforkctl logs` over `collectDiagnostics`)
+  copies raw log tails without server-host/address redaction. Before F25 advertises
+  unattended `diagnostics.export` or `logs.export` on Windows, `DiagnosticsExporter` and the
+  log query path **must** apply `LogRedactor`-equivalent token redaction over configured
+  tunnel endpoints (matching macOS `server-N` rules) or **explicitly withhold** raw log tails
+  with `redactionStatus: "withheld"` when safe redaction is unavailable. Setting
+  `includeServerAddresses` (`FC-119`) permits server addresses in the sanitized config/system
+  sections only and **never** permits unredacted credentials, keys, or UUIDs.
+
 ## Open items
 
 - **t1/pilot-gps user flow (not a Windows issue) — resolved 2026-08-27.** In S5 the
@@ -1532,7 +1759,7 @@ at the pinned version's `main`, OpenVPN `Changes.rst` and sources at `master`,
 ### Configs
 
 Two sing-box configs and the rule-set files, all in `C:\wf\sb\`. Both are the
-[two-tunnels golden](../../macos/WayforkCore/Tests/WayforkCoreTests/Golden/two-tunnels/sing-box.json)
+[two-tunnels golden](../../fixtures/singbox/two-tunnels/sing-box.json)
 adapted for Windows: `interface_name` `Wayfork`, `bind_interface` `Wayfork-N`,
 `process_path` of `openvpn.exe`, `dns-direct` named explicitly (the `local` transport
 loops under the resolver override, 2026-08-26), a third tunnel (second OpenVPN), a Clash

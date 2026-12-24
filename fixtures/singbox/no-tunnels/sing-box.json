@@ -1,7 +1,6 @@
 {
   "dns" : {
     "final" : "dns-direct",
-    "independent_cache" : true,
     "rules" : [
       {
         "action" : "predefined",
@@ -104,12 +103,6 @@
         "path" : "rules-direct.json",
         "tag" : "rules-direct",
         "type" : "local"
-      },
-      {
-        "format" : "source",
-        "path" : "rules-direct-ip.json",
-        "tag" : "rules-direct-ip",
-        "type" : "local"
       }
     ],
     "rules" : [
@@ -129,8 +122,7 @@
       {
         "outbound" : "direct",
         "rule_set" : [
-          "rules-direct",
-          "rules-direct-ip"
+          "rules-direct"
         ]
       },
       {

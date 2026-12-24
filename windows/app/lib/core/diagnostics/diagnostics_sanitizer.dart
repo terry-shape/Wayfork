@@ -28,6 +28,7 @@ abstract final class DiagnosticsSanitizer {
     'public_key',
     'short_id',
     'private_key',
+    'pre_shared_key',
     'psk',
     'ovpn',
     'credentials',
@@ -40,6 +41,7 @@ abstract final class DiagnosticsSanitizer {
     'sni',
     'hostname',
     'Host',
+    'address',
   };
 
   /// Sanitizes any JSON document, including a top-level scalar. Dart maps keep

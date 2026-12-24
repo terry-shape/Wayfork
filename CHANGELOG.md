@@ -6,6 +6,121 @@ All notable changes to Wayfork are recorded here. The format follows
 
 ## [Unreleased]
 
+- **General → Check connection** compares the current network path and a selected
+  tunnel. Check DNS, TCP, TLS, HTTP responses and recent failures, then copy a
+  summary without endpoint names or raw logs.
+- Update automatic DNS after DHCP changes, preserve provider notices during
+  bounded subscription downloads and improve diagnostic export redaction.
+
+## [0.14.0] — 2026-12-21
+
+### Added
+
+- **macOS `wayforkctl`.** Discover commands and their requirements with `help --json`
+  and `capabilities`. Use `doctor` to see why a destination took a particular route.
+  Enable, disable or retry a tunnel from the CLI. Enable and disable support a dry run
+  and automatic rollback. Inspect, confirm or revert a pending change by ID.
+
+### Fixed
+
+- **Windows tray menu** ([#9](https://github.com/fosteev/Wayfork/pull/9)). Latency
+  updates no longer rebuild the menu in the background. Opening a changed menu
+  releases the previous menu and all its submenus, preventing a desktop heap leak.
+
+## [0.13.3] — 2026-12-15
+
+### Fixed
+
+- **WireGuard recovery on macOS and Windows** ([#5](https://github.com/fosteev/Wayfork/issues/5)).
+  When a peer's public IP changes, Wayfork keeps its hostname and sing-box 1.14.9
+  looks it up again on handshake retries. Other tunnels keep running. Use a hostname
+  in the WireGuard `Endpoint` field to enable recovery.
+- **Windows Rules layout.** At narrow window widths, `Test all` and the exit selector
+  move below the list title so the controls stay visible.
+
+## [0.13.2] — 2026-12-15
+
+On-demand rule host probing on macOS and Windows, plus a searchable exit picker and
+submenu stability fix in macOS Rules settings.
+
+### Added
+
+- **On-demand `Test` and `Test all` host probing (macOS & Windows).** Probe individual
+  domain/IP rules, Route Trace results, or an entire rule list through its resolved exit
+  directly from Settings › Rules, with live progress and a `Stop` action during batch runs.
+- **Searchable exit picker in Settings › Rules (macOS).** Replaced native context-menu
+  dropdowns in Settings › Rules (list header, `Everything else`, `Switch route…`, pinned
+  rule chips, and New list sheet) with a searchable `.popover` picker supporting multi-token
+  search (name, protocol, active group member), keyboard navigation (`↑`/`↓`/`Enter`/`Esc`),
+  status glyphs, and live latency without closing on updates.
+
+### Fixed
+
+- **Open exit menus no longer collapse every second (macOS).** `AppModel` now caches
+  latency and group states and only notifies observers on actual value changes instead of
+  every 1-second traffic counter tick; native `Menu` exit lists (menu bar popover and rule
+  row context menu) also drop the nested `N more…` submenu in favor of a flat scrollable
+  list.
+
+## [0.13.1] — 2026-12-14
+
+Keep tunnel latency steady across sing-box restarts when toggling a tunnel on both macOS
+and Windows.
+
+### Fixed
+
+- **Latency preserved across tunnel toggles (macOS & Windows).** Enabling or disabling one
+  tunnel no longer clears latency history and sparklines or re-probes every other tunnel
+  from scratch when sing-box restarts. Both the macOS daemon (`LatencyProber`) and Windows
+  service now keep existing tunnel samples across restarts, drop disabled tunnels, probe
+  only newly enabled tunnels immediately, and re-apply *first live* group selectors;
+  histories still clear on Turn Off.
+- **No blank latency flash during restart.** Both the macOS and Windows apps keep the last
+  known latency figures visible on untouched tunnels while sing-box restarts, instead of
+  flashing `—` until the next traffic snapshot arrives.
+
+## [0.13.0] — 2026-12-14
+
+Named rule lists (F24), redesigned Split Workspace Rules UI, Route Trace, and live
+per-rule traffic on both macOS and Windows.
+
+### Added
+
+- **Named rule lists (F24).** Rules now live in user-owned purpose lists (such as AI
+  Services, Work, or Banks) independent of exits. Switch a list's exit in one click from
+  Settings, the macOS menu bar popover, or the Windows Dashboard/tray with a 10-second
+  Undo bar; pin individual rules to keep their own exit across list switches; pause whole
+  lists (skipping all rows including pins). Existing stores migrate automatically,
+  preserving runtime precedence and placing previously inactive duplicates into visibly
+  paused lists.
+- **Split Workspace Rules UI (macOS & Windows).** Settings › Rules is now a two-pane
+  workspace: a left rail with `Search or test site…`, `Direct first`, draggable numbered
+  `Priority lists` (accepting dragged rule rows from the table), `Discovery › Recent
+  sites`, and a pinned `Everything else` fallback footer; and a right detail pane with
+  inline quick-add, bulk multi-select actions (`Move to list`, `Pause`, `Delete`),
+  quiet inline match/protocol pickers, clickable pin chips, `Shadowed by <List> · Show →`
+  jumps, and popover/dialog notes.
+- **Route Trace.** Typing a domain or IPv4/CIDR into the Rules search bar evaluates it
+  against the exact active sing-box rule order (`RuleTrace`) and shows which exit and
+  list win, which later rules are shadowed, and caveats when active app or transport-narrowed
+  rules could apply.
+- **Per-rule traffic (macOS & Windows).** Both the macOS daemon and Windows Go service
+  now attribute live per-connection rates and totals to the winning F24 rule UUID,
+  displayed inline per row (`tabular-nums`, full breakdown in tooltips) and aggregated on
+  each list in the rail without rebuilding inline editors on 1-second ticks.
+
+### Changed
+
+- **Store schema 4, export version 4.** Stores and exports written by 0.13.0 carry named
+  rule lists; older builds refuse them cleanly instead of discarding list metadata.
+- **Settings window sizing (macOS).** Default window size raised from `820 × 560` to
+  `920 × 600` (minimum `840 × 520`), removing the rigid inner 800 pt lock on Rules.
+
+### Fixed
+
+- Preserve stored Keychain / DPAPI secrets when `store.json` fails to load, comes from a
+  newer schema, or is reset to a backup, instead of pruning them as orphans on startup.
+
 ## [0.12.0] — 2026-12-09
 
 Subscriptions from device-limited providers on both platforms. Checked live on macOS

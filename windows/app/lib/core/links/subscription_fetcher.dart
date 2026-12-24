@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:wayfork/core/links/proxy_link_parser.dart';
 import 'package:wayfork/core/links/subscription_device_id.dart';
@@ -20,7 +21,11 @@ enum DeviceLimitStatus {
   /// Reads the status from response headers; [header] looks a name up
   /// case-insensitively, values compare case-insensitively to `true`.
   static DeviceLimitStatus fromHeaders(String? Function(String name) header) {
-    bool isTrue(String name) => header(name)?.trim().toLowerCase() == 'true';
+    bool isTrue(String name) =>
+        header(
+          name,
+        )?.split(',').any((value) => value.trim().toLowerCase() == 'true') ??
+        false;
     if (isTrue('x-hwid-max-devices-reached')) return limitReached;
     if (isTrue('x-hwid-not-supported')) return rejected;
     return none;
@@ -59,7 +64,7 @@ abstract final class SubscriptionFetcher {
     DeviceFacts? device,
     HttpClient? client,
   }) async {
-    if (url.scheme.toLowerCase() != 'https') {
+    if (url.scheme != 'https' || url.host.isEmpty) {
       throw const ProxyLinkException(
         ProxyLinkError.unsupported,
         'subscriptions must use https',
@@ -70,28 +75,65 @@ abstract final class SubscriptionFetcher {
     http.userAgent = 'Wayfork/${WayforkVersion.app}';
     // The host the user pasted, before any redirect, keys the device ID.
     final deviceHeaders = device?.headers(url.host) ?? const <String, String>{};
+    var rejected = false;
     try {
-      final HttpClientResponse response;
-      final List<int> bytes;
-      try {
-        final request = await http.getUrl(url).timeout(timeout);
-        request.headers.set(HttpHeaders.acceptHeader, 'text/plain, */*;q=0.1');
-        deviceHeaders.forEach(request.headers.set);
-        response = await request.close().timeout(timeout);
-        bytes = await response
-            .fold<List<int>>([], (all, chunk) => all..addAll(chunk))
-            .timeout(timeout);
-      } on Object catch (error) {
-        throw ProxyLinkException(ProxyLinkError.invalid, _describe(error));
-      }
-      final finalUrl = response.redirects.isEmpty
-          ? url
-          : response.redirects.last.location;
-      if (finalUrl.scheme.toLowerCase() != 'https' && finalUrl.hasScheme) {
-        throw const ProxyLinkException(
-          ProxyLinkError.unsupported,
-          'subscription redirected away from https',
+      // One deadline for DNS, connection, all redirects and the response body.
+      return await _load(
+        http,
+        url,
+        deviceHeaders,
+        () => rejected = true,
+      ).timeout(timeout);
+    } on ProxyLinkException {
+      rethrow;
+    } on Object catch (error) {
+      // Slow or truncated provider notices are optional once rejection is known.
+      if (rejected) {
+        return SubscriptionResponse(
+          body: '',
+          deviceLimit: DeviceLimitStatus.rejected,
+          sentDeviceId: deviceHeaders.containsKey('x-hwid'),
         );
+      }
+      // Transport exception messages can contain the full bearer URL.
+      throw ProxyLinkException(ProxyLinkError.invalid, _describe(error));
+    } finally {
+      if (client == null) http.close(force: true);
+    }
+  }
+
+  static Future<SubscriptionResponse> _load(
+    HttpClient http,
+    Uri original,
+    Map<String, String> deviceHeaders,
+    void Function() onRejection,
+  ) async {
+    var target = original;
+    for (var hops = 0; hops <= 5; hops++) {
+      final request = await http.getUrl(target);
+      request.followRedirects = false;
+      request.headers.set(HttpHeaders.acceptHeader, 'text/plain, */*;q=0.1');
+      if (target.origin == original.origin) {
+        deviceHeaders.forEach(request.headers.set);
+      }
+      final response = await request.close();
+      if (response.isRedirect) {
+        final location = response.headers.value(HttpHeaders.locationHeader);
+        await response.listen(null).cancel();
+        if (location == null) {
+          throw const ProxyLinkException(
+            ProxyLinkError.invalid,
+            'missing redirect location',
+          );
+        }
+        target = target.resolve(location);
+        if (target.scheme != 'https' || target.host.isEmpty) {
+          throw const ProxyLinkException(
+            ProxyLinkError.unsupported,
+            'subscription redirected away from https',
+          );
+        }
+        continue;
       }
       if (response.statusCode < 200 || response.statusCode > 299) {
         throw ProxyLinkException(
@@ -99,34 +141,64 @@ abstract final class SubscriptionFetcher {
           'server answered ${response.statusCode}',
         );
       }
-      if (bytes.length > maxBodyBytes) {
+      final verdict = DeviceLimitStatus.fromHeaders(
+        (name) => response.headers[name]?.join(','),
+      );
+      if (verdict == DeviceLimitStatus.rejected) onRejection();
+      return readBody(
+        response,
+        verdict: verdict,
+        sentDeviceId: deviceHeaders.containsKey('x-hwid'),
+      );
+    }
+    throw const ProxyLinkException(
+      ProxyLinkError.invalid,
+      'too many redirects',
+    );
+  }
+
+  /// Verdicts apply even if the provider sends an unusable notice body.
+  static Future<SubscriptionResponse> readBody(
+    Stream<List<int>> body, {
+    required DeviceLimitStatus verdict,
+    required bool sentDeviceId,
+  }) async {
+    SubscriptionResponse result(String text) => SubscriptionResponse(
+      body: text,
+      deviceLimit: verdict,
+      sentDeviceId: sentDeviceId,
+    );
+    if (verdict == DeviceLimitStatus.limitReached) return result('');
+    final bytes = BytesBuilder();
+    await for (final chunk in body) {
+      if (chunk.length > maxBodyBytes - bytes.length) {
+        if (verdict == DeviceLimitStatus.rejected) return result('');
         throw const ProxyLinkException(
           ProxyLinkError.invalid,
           'subscription is larger than 1 MiB',
         );
       }
-      final deviceLimit = DeviceLimitStatus.fromHeaders(response.headers.value);
-      try {
-        return SubscriptionResponse(
-          body: utf8.decode(bytes),
-          deviceLimit: deviceLimit,
-          sentDeviceId: deviceHeaders.containsKey('x-hwid'),
-        );
-      } on FormatException {
-        throw const ProxyLinkException(
-          ProxyLinkError.invalid,
-          'subscription is not text',
-        );
-      }
-    } finally {
-      if (client == null) http.close(force: true);
+      bytes.add(chunk);
+    }
+    try {
+      return result(utf8.decode(bytes.takeBytes()));
+    } on FormatException {
+      if (verdict == DeviceLimitStatus.rejected) return result('');
+      throw const ProxyLinkException(
+        ProxyLinkError.invalid,
+        'subscription is not text',
+      );
     }
   }
 
   static String _describe(Object error) => switch (error) {
     TimeoutException() => 'timed out',
-    SocketException(:final message) => message,
-    HttpException(:final message) => message,
-    _ => '$error',
+    TlsException() => 'TLS handshake or certificate verification failed',
+    SocketException(:final message)
+        when message.toLowerCase().contains('host lookup') =>
+      'DNS lookup failed',
+    SocketException() => 'connection failed',
+    HttpException() => 'invalid HTTP response',
+    _ => 'could not fetch subscription',
   };
 }

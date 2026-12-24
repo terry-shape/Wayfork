@@ -48,6 +48,20 @@ public enum SystemDNS {
             return [override]
         }
 
+        /// Compare the inputs used by the generator. Wayfork's own resolver override
+        /// masks a DHCP change, but the first DHCP server still supplies dns-direct.
+        public func requiresApply(
+            after previous: Snapshot, override: String?, directDNS: DirectDNS
+        ) -> Bool {
+            if router != previous.router || primaryService != previous.primaryService
+                || effectiveServers(override: override)
+                    != previous.effectiveServers(override: override)
+            {
+                return true
+            }
+            return directDNS == .system && networkServers.first != previous.networkServers.first
+        }
+
         /// The effective resolvers the generator may route into the TUN. A host route for
         /// the default gateway through the TUN makes the gateway unreachable from the
         /// physical interface, which cuts every direct and tunnel-server connection

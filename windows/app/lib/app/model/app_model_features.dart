@@ -8,7 +8,14 @@ extension AppModelFeatures on AppModel {
 
   /// Latest probe of a tunnel; null before the first round or without a fresh
   /// sample.
-  LatencySample? latency(Tunnel tunnel) => _traffic?.latency[tunnel.id];
+  LatencySample? latency(Tunnel tunnel) {
+    if (!_desiredOn || !tunnel.isEnabled) return null;
+    if (tunnel.kind.isOpenVPN &&
+        tunnelState(tunnel.id) is! TunnelStateConnected) {
+      return null;
+    }
+    return (_traffic?.latency ?? _cachedLatency)[tunnel.id];
+  }
 
   // Recent hosts (F15)
 
@@ -54,11 +61,16 @@ extension AppModelFeatures on AppModel {
   String recentRulePattern(String host) => RulePattern.registrableDomain(host);
 
   /// Creates the suffix rule and drops the row.
-  Future<String?> routeRecent(String host, {required RuleTarget via}) async {
+  Future<String?> routeRecent(
+    String host, {
+    RuleTarget? via,
+    String? listID,
+  }) async {
     final message = await addRule(
       pattern: recentRulePattern(host),
       match: RuleMatch.suffix,
-      target: via,
+      target: via ?? const RuleTargetDirect(),
+      listID: listID,
     );
     if (message != null) return message;
     hideRecent(host);
@@ -237,7 +249,7 @@ extension AppModelFeatures on AppModel {
 
   /// The reason in the user's words for one row.
   String failedReason(FailedHost row) =>
-      FailedText.reason(row.reason, exitName: _store.exitName(row.exit));
+      FailedText.summary(row, exitName: _store.exitName(row.exit));
 
   /// `direct`, the tunnel or group name, or `—` for a blocked lookup.
   String failedVia(FailedHost row) {

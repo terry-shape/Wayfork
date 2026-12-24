@@ -43,6 +43,7 @@ private struct JSONTreeSanitizer {
         "public_key",
         "short_id",
         "private_key",
+        "pre_shared_key",
         "psk",
         "ovpn",
         "credentials",
@@ -50,7 +51,7 @@ private struct JSONTreeSanitizer {
     ]
 
     fileprivate static let serverKeys: Set<String> = [
-        "server", "host", "server_name", "sni", "hostname", "Host",
+        "server", "host", "server_name", "sni", "hostname", "Host", "address",
     ]
 
     let options: SanitizerOptions

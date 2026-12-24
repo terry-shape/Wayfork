@@ -90,7 +90,9 @@ public enum DeviceLimitStatus: Sendable, Equatable {
     /// Reads the status from response headers; names and values compare case-insensitively.
     public init(header: (String) -> String?) {
         func isTrue(_ name: String) -> Bool {
-            header(name)?.trimmingCharacters(in: .whitespaces).lowercased() == "true"
+            header(name)?.split(separator: ",").contains {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+            } ?? false
         }
         if isTrue("x-hwid-max-devices-reached") {
             self = .limitReached

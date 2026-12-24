@@ -33,57 +33,40 @@ enum DiagnosticsExporter {
     }
 
     private static func build(_ input: Input, to destination: URL) throws {
-        let fileManager = FileManager.default
-        let staging = fileManager.temporaryDirectory.appendingPathComponent(
-            "wayfork-diagnostics-\(UUID().uuidString)", isDirectory: true)
-        let root = staging.appendingPathComponent("wayfork-diagnostics", isDirectory: true)
-        try fileManager.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? fileManager.removeItem(at: staging) }
-
-        let options = SanitizerOptions(includeServerAddresses: input.includeServerAddresses)
-        try write(systemReport(input), to: root.appendingPathComponent("system.txt"))
-        let storeJSON = try StoreCodec.encode(input.store)
-        try DiagnosticsSanitizer.sanitizeJSON(storeJSON, options: options)
-            .write(to: root.appendingPathComponent("store.json"))
-        if let plan = input.plan {
-            try write(
-                DiagnosticsSanitizer.sanitizeJSON(plan.singBox.config, options: options),
-                to: root.appendingPathComponent("sing-box.json"))
-            for (name, contents) in plan.singBox.ruleSets {
-                try write(contents, to: root.appendingPathComponent(name))
+        try DiagnosticsArchive.write(
+            to: destination, storeJSON: StoreCodec.encode(input.store),
+            singBoxConfig: input.plan?.singBox.config,
+            options: SanitizerOptions(includeServerAddresses: input.includeServerAddresses)
+        ) { root in
+            try write(systemReport(input), to: root.appendingPathComponent("system.txt"))
+            if let plan = input.plan {
+                for (name, contents) in plan.singBox.ruleSets {
+                    try write(contents, to: root.appendingPathComponent(name))
+                }
             }
-        }
-        for name in [LogCenter.runtimeFileName, LogCenter.appFileName] {
-            let source = input.logDirectory.appendingPathComponent("\(name).log")
-            if let data = tail(of: source, maxBytes: maxLogBytes) {
-                try data.write(to: root.appendingPathComponent("\(name).log"))
+            for name in [LogCenter.runtimeFileName, LogCenter.appFileName] {
+                let source = input.logDirectory.appendingPathComponent("\(name).log")
+                if let data = tail(of: source, maxBytes: maxLogBytes) {
+                    try data.write(to: root.appendingPathComponent("\(name).log"))
+                }
             }
-        }
-        if let daemon = input.daemon {
-            let daemonDirectory = root.appendingPathComponent("daemon", isDirectory: true)
-            try fileManager.createDirectory(at: daemonDirectory, withIntermediateDirectories: true)
-            try write(
-                daemon.daemonLogTail.joined(separator: "\n"),
-                to: daemonDirectory.appendingPathComponent("daemon.log"))
-            for (name, lines) in daemon.childLogTails {
+            if let daemon = input.daemon {
+                let daemonDirectory = root.appendingPathComponent("daemon", isDirectory: true)
+                try fileManager.createDirectory(
+                    at: daemonDirectory, withIntermediateDirectories: true)
                 try write(
-                    lines.joined(separator: "\n"),
-                    to: daemonDirectory.appendingPathComponent("\(name).log"))
+                    daemon.daemonLogTail.joined(separator: "\n"),
+                    to: daemonDirectory.appendingPathComponent("daemon.log"))
+                for (name, lines) in daemon.childLogTails {
+                    try write(
+                        lines.joined(separator: "\n"),
+                        to: daemonDirectory.appendingPathComponent("\(name).log"))
+                }
+                try write(
+                    daemon.runDirectoryListing.joined(separator: "\n"),
+                    to: daemonDirectory.appendingPathComponent("run-listing.txt"))
+                try write(daemon.routes, to: daemonDirectory.appendingPathComponent("routes.txt"))
             }
-            try write(
-                daemon.runDirectoryListing.joined(separator: "\n"),
-                to: daemonDirectory.appendingPathComponent("run-listing.txt"))
-            try write(daemon.routes, to: daemonDirectory.appendingPathComponent("routes.txt"))
-        }
-
-        try? fileManager.removeItem(at: destination)
-        let ditto = Process()
-        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        ditto.arguments = ["-c", "-k", "--keepParent", root.path, destination.path]
-        try ditto.run()
-        ditto.waitUntilExit()
-        guard ditto.terminationStatus == 0 else {
-            throw CocoaError(.fileWriteUnknown)
         }
     }
 

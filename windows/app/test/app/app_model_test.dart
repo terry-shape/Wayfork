@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -31,6 +33,22 @@ void main() {
   late Harness h;
 
   tearDown(() => h.dispose());
+
+  test(
+    'invalid membership leaves the last good store and pending apply unchanged',
+    () async {
+      h = Harness();
+      h.service.status = RuntimeStatus.stopped;
+      await h.start();
+      final before = h.model.store;
+      await expectLater(
+        h.model.update((store) => store.copyWith(lists: [])),
+        throwsFormatException,
+      );
+      expect(h.model.store, before);
+      expect(h.service.applied, isEmpty);
+    },
+  );
 
   group('bootstrap', () {
     test(
@@ -109,31 +127,53 @@ void main() {
       expect(h.model.transition, isNull);
     });
 
-    test('a newer store schema disables persistence', () async {
-      h = Harness();
-      h.storage.loadError = const StoreRepositoryException.newerSchema(
-        found: 3,
-        supported: 2,
-      );
-      await h.start();
-      expect(h.model.persistenceDisabled, isTrue);
-      expect(h.model.alerts.single.severity, AlertSeverity.critical);
-      expect(h.model.alerts.single.title, 'Settings from a newer Wayfork');
-      await h.model.setEnabled(h.sample.work.id, false);
-      expect(h.storage.saved, isEmpty);
-    });
+    List<SecretKey> seededKeys(Harness h) => [
+      SecretKey(SecretKind.ovpn, h.sample.work.id),
+      SecretKey(SecretKind.credentials, h.sample.work.id),
+      SecretKey(SecretKind.uuid, h.sample.home.id),
+    ];
 
-    test('a reset store is reported with its backup', () async {
+    test(
+      'a newer store schema disables persistence and preserves secrets',
+      () async {
+        h = Harness();
+        h.storage.loadError = const StoreRepositoryException.newerSchema(
+          found: 3,
+          supported: 2,
+        );
+        await h.start();
+        expect(h.model.persistenceDisabled, isTrue);
+        expect(h.model.alerts.single.severity, AlertSeverity.critical);
+        expect(h.model.alerts.single.title, 'Settings from a newer Wayfork');
+        expect(await h.secrets.allKeys(), unorderedEquals(seededKeys(h)));
+        await h.model.setEnabled(h.sample.work.id, false);
+        expect(h.storage.saved, isEmpty);
+      },
+    );
+
+    test(
+      'a reset store is reported with its backup and preserves secrets',
+      () async {
+        h = Harness();
+        h.storage.stored = Store.empty;
+        h.storage.corruptBackup = File(r'C:\Users\x\store.json.corrupt-1');
+        await h.start();
+        expect(h.model.alerts.single.title, 'Settings were reset');
+        expect(
+          h.model.alerts.single.action,
+          const AppAction.revealFile(r'C:\Users\x\store.json.corrupt-1'),
+        );
+        expect(await h.secrets.allKeys(), unorderedEquals(seededKeys(h)));
+        h.model.dismissAlert(h.model.alerts.single);
+        expect(h.model.alerts, isEmpty);
+      },
+    );
+
+    test('a store load error preserves secrets', () async {
       h = Harness();
-      h.storage.corruptBackup = File(r'C:\Users\x\store.json.corrupt-1');
+      h.storage.loadError = StateError('disk read failed');
       await h.start();
-      expect(h.model.alerts.single.title, 'Settings were reset');
-      expect(
-        h.model.alerts.single.action,
-        const AppAction.revealFile(r'C:\Users\x\store.json.corrupt-1'),
-      );
-      h.model.dismissAlert(h.model.alerts.single);
-      expect(h.model.alerts, isEmpty);
+      expect(await h.secrets.allKeys(), unorderedEquals(seededKeys(h)));
     });
 
     test('mirrors the launch-at-login registration', () async {
@@ -413,6 +453,48 @@ void main() {
       );
     });
 
+    test('a DHCP change behind the override updates dns-direct once', () async {
+      h = Harness();
+      await h.startOn();
+      h.dns = SystemDnsSnapshot(
+        const ['198.51.100.53'],
+        h.dns.router,
+        networkServers: const ['198.51.100.53'],
+      );
+      h.networkChanges.add(null);
+      await waitFor(() => h.service.applied.length == 2);
+      final config = jsonDecode(h.service.applied.last.singBox.config) as Map;
+      final servers = config['dns']['servers'] as List;
+      final direct = servers.singleWhere((s) => s['tag'] == 'dns-direct');
+      expect(direct['server'], '198.51.100.53');
+      h.networkChanges.add(null);
+      await h.settle();
+      expect(h.service.applied, hasLength(2));
+    });
+
+    test(
+      'a rejected DHCP update is retried on the next network event',
+      () async {
+        h = Harness();
+        await h.startOn();
+        h.dns = SystemDnsSnapshot(
+          const ['198.51.100.53'],
+          h.dns.router,
+          networkServers: const ['198.51.100.53'],
+        );
+        h.service.applyResult = ApplyResult.failure(
+          DaemonError.startFailed(logTail: const ['synthetic failure']),
+        );
+        h.networkChanges.add(null);
+        await waitFor(
+          () => h.appLog.any((line) => line.startsWith('apply rejected:')),
+        );
+        h.service.applyResult = ApplyResult.success;
+        h.networkChanges.add(null);
+        await waitFor(() => h.service.applied.length == 3);
+      },
+    );
+
     test('an unresolvable server is logged', () async {
       h = Harness();
       h.resolvable.clear();
@@ -609,12 +691,24 @@ void main() {
       await h.startOn();
       await h.settle();
       final applies = h.service.applied.length;
+      // Observe the failure before the timer fires. Pumping a fixed number
+      // of event turns here can consume the entire retry interval on CI.
+      final failed = Completer<void>();
+      void onStatus() {
+        if (h.model.status?.engine is EngineStateFailed &&
+            !failed.isCompleted) {
+          failed.complete();
+        }
+      }
+
+      h.model.addListener(onStatus);
       h.service.current.pushStatus(
         RuntimeStatus(
           engine: const EngineState.failed(reason: 'singbox.startFailed'),
         ),
       );
-      await pumpEventQueue();
+      await failed.future.timeout(const Duration(seconds: 2));
+      h.model.removeListener(onStatus);
       await h.model.turnOff();
       await h.settle();
       expect(h.service.applied, hasLength(applies));
@@ -701,6 +795,51 @@ void main() {
       expect(h.model.directTraffic?.connections, 2);
       await h.settle(const Duration(milliseconds: 150));
       expect(h.model.traffic, isNull);
+    });
+
+    test('latency survives brief engine restarts and clears on turn off', () async {
+      h = Harness();
+      await h.startOn();
+      h.service.current.pushStatus(
+        running(planHash: h.model.lastPlan!.planHash),
+      );
+      final sample = LatencySample(milliseconds: 58, history: const [58]);
+      final snapshot = TrafficSnapshot(
+        sampledAt: fakeSince,
+        interval: 1,
+        tunnels: {h.sample.home.id: const TrafficCounters(connections: 1)},
+        direct: const TrafficCounters(),
+        latency: {h.sample.home.id: sample},
+      );
+      h.service.current.push(ServiceEvent.trafficChanged, snapshot.toJson());
+      await pumpEventQueue();
+      expect(h.model.latency(h.sample.home), sample);
+
+      // Engine restarts (e.g. another tunnel toggled): traffic clears, latency stays.
+      h.service.current.pushStatus(RuntimeStatus.stopped);
+      await pumpEventQueue();
+      expect(h.model.traffic, isNull);
+      expect(h.model.isEngineRestarting, isTrue);
+      expect(h.model.latency(h.sample.home), sample);
+
+      h.service.current.pushStatus(
+        RuntimeStatus(engine: const EngineState.starting()),
+      );
+      await pumpEventQueue();
+      expect(h.model.isEngineRestarting, isTrue);
+      expect(h.model.latency(h.sample.home), sample);
+
+      // Engine back up before the first snapshot arrives: still no blank flash.
+      h.service.current.pushStatus(
+        running(planHash: h.model.lastPlan!.planHash),
+      );
+      await pumpEventQueue();
+      expect(h.model.isEngineRestarting, isFalse);
+      expect(h.model.latency(h.sample.home), sample);
+
+      // Turn Off clears cached latency.
+      await h.model.turnOff();
+      expect(h.model.latency(h.sample.home), isNull);
     });
   });
 
@@ -877,6 +1016,32 @@ AllowedIPs = 0.0.0.0/0
       // No link form: Copy is not offered for WireGuard.
       expect(await h.model.linkURI(added), isNull);
       expect(h.model.maskedLinkURI(added), isEmpty);
+      await h.model.turnOn();
+      Map endpoint() {
+        final config = jsonDecode(h.service.applied.last.singBox.config) as Map;
+        return (config['endpoints'] as List).single as Map;
+      }
+
+      // Peer lookups must survive both missing and stale system DNS. sing-box
+      // resolves on handshake retries, independently of destination DNS.
+      expect(endpoint()['peers'][0]['address'], 'wg.example.net');
+      expect(endpoint()['domain_resolver'], {
+        'server': 'dns-direct',
+        'strategy': 'ipv4_only',
+        'disable_cache': true,
+      });
+      h.resolvable.add('wg.example.net');
+      await h.model.applyNow();
+      expect(endpoint()['peers'][0]['address'], 'wg.example.net');
+      expect(endpoint()['domain_resolver']['disable_cache'], isTrue);
+      final config = jsonDecode(h.service.applied.last.singBox.config) as Map;
+      final servers = config['dns']['servers'] as List;
+      expect(
+        servers.any(
+          (s) => s['tag'] == 'dns-t-${added.id}' && s['server'] == '10.9.0.1',
+        ),
+        isTrue,
+      );
     });
 
     test('renames with validation', () async {
@@ -905,10 +1070,13 @@ AllowedIPs = 0.0.0.0/0
       await h.model.setDefaultTunnel(id);
       expect(h.model.isDefaultTunnel(id), isTrue);
       expect(h.model.effectiveDefaultTunnel?.id, id);
-      expect(h.model.deleteTunnelMessage(id), contains('and its 3 sites'));
+      expect(
+        h.model.deleteTunnelMessage(id),
+        contains('3 rules will be removed from Work'),
+      );
       expect(
         h.model.deleteTunnelMessage(h.sample.lab.id),
-        contains('its 1 site?'),
+        contains('1 rule will be removed from Lab'),
       );
       h.model.expandedTunnelID = id;
       await h.model.deleteTunnel(id);
@@ -981,9 +1149,9 @@ AllowedIPs = 0.0.0.0/0
         isNull,
       );
       expect(h.model.store.rules.last.pattern, 'new.example.org');
-      expect(h.model.store.rules.last.target, home);
+      expect(h.model.store.targetFor(h.model.store.rules.last), home);
       expect(h.model.quickAddTarget, home);
-      // The same name moves to another target instead of duplicating.
+      // Another exit selects another list and preserves the original row.
       expect(
         await h.model.quickAdd(
           input: 'new.example.org',
@@ -993,9 +1161,12 @@ AllowedIPs = 0.0.0.0/0
       );
       expect(
         h.model.store.rules.where((r) => r.pattern == 'new.example.org'),
-        hasLength(1),
+        hasLength(2),
       );
-      expect(h.model.store.rules.last.target, const RuleTargetDirect());
+      expect(
+        h.model.store.targetFor(h.model.store.rules.last),
+        const RuleTargetDirect(),
+      );
       expect(
         await h.model.quickAdd(input: 'not a host!', target: home),
         isNotNull,
@@ -1003,7 +1174,7 @@ AllowedIPs = 0.0.0.0/0
       expect(h.appLog, contains('rule added: new.example.org → Home'));
       expect(
         h.appLog,
-        contains('rule updated: new.example.org → Not via any tunnel'),
+        contains('rule added: new.example.org → Not via any tunnel'),
       );
     });
 
@@ -1023,7 +1194,7 @@ AllowedIPs = 0.0.0.0/0
       );
       // Appended right after Work's last rule, before Home's group.
       expect(h.model.store.rules[3].pattern, 'x.example.com');
-      expect(h.model.store.rules[3].target, work);
+      expect(h.model.store.targetFor(h.model.store.rules[3]), work);
       expect(
         await h.model.addRule(
           pattern: 'x.example.com',

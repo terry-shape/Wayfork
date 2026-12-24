@@ -78,7 +78,7 @@ func (f *FailedConnections) Ingest(line string, level LogLevel, now time.Time) {
 		// as it was (verify); IsBlockedLine reads the same shape.
 		if (target == "reject" || target == "predefined") && strings.Contains(rest, "rule_set="+BlockListRuleSetTag) {
 			f.sawMatchLine = true
-			f.record(id, FailureReason{Kind: FailureBlocked}, "", true, now)
+			f.record(id, FailureReason{Kind: FailureBlocked}, "", "", true, now)
 		}
 	} else if tag, host, ok := openedOutbound(rest); ok {
 		// `outbound/<type>[<tag>]: outbound connection to <host>:<port>` — the exit for
@@ -103,7 +103,7 @@ func (f *FailedConnections) Ingest(line string, level LogLevel, now time.Time) {
 			exit := exitIDForTarget(tag)
 			pending := f.remember(id)
 			pending.host = stripPort(hostPort)
-			f.record(id, classifyFailure(errText, exit), exit, true, now)
+			f.record(id, classifyFailure(errText), failureStage(errText), exit, true, now)
 		}
 	}
 }
@@ -188,7 +188,7 @@ func (f *FailedConnections) remember(id string) *failedPending {
 	return pending
 }
 
-func (f *FailedConnections) record(id string, reason FailureReason, exitOverride string, overrideExit bool, now time.Time) {
+func (f *FailedConnections) record(id string, reason FailureReason, stage, exitOverride string, overrideExit bool, now time.Time) {
 	pending, ok := f.pending[id]
 	if !ok || pending.host == "" {
 		return
@@ -210,10 +210,11 @@ func (f *FailedConnections) record(id string, reason FailureReason, exitOverride
 		row.Count++
 		row.LastSeen = NewTimestamp(now)
 		row.Reason = reason
+		row.Stage = stage
 		row.Exit = exit
 		f.rows[key] = row
 	} else {
-		f.rows[key] = FailedHost{Host: pending.host, ProcessPath: pending.processPath, Exit: exit, Reason: reason, Count: 1, LastSeen: NewTimestamp(now)}
+		f.rows[key] = FailedHost{Host: pending.host, ProcessPath: pending.processPath, Exit: exit, Reason: reason, Stage: stage, Count: 1, LastSeen: NewTimestamp(now)}
 		if len(f.rows) > FailedHostCapacity {
 			ordered := f.Snapshot()
 			delete(f.rows, ordered[len(ordered)-1].ID())
@@ -354,22 +355,42 @@ func exitIDForTarget(target string) string {
 	return target
 }
 
-func classifyFailure(errText, exit string) FailureReason {
+// A DNS lookup may itself use TCP. A bare timeout identifies no stage.
+func failureStage(errText string) string {
 	text := strings.ToLower(errText)
 	switch {
-	case strings.Contains(text, "timeout"):
+	case strings.Contains(text, "lookup "), strings.Contains(text, "dns:"), strings.Contains(text, "dns lookup"),
+		strings.Contains(text, "no such host"), strings.Contains(text, "nxdomain"), strings.Contains(text, "server misbehaving"):
+		return "DNS"
+	case strings.Contains(text, "tls:"), strings.Contains(text, "tls "), strings.Contains(text, "x509:"), strings.Contains(text, "certificate"):
+		return "TLS"
+	case strings.Contains(text, "network is unreachable"), strings.Contains(text, "no route to host"):
+		return "Route"
+	case strings.Contains(text, "tcp "), strings.Contains(text, "tcp:"):
+		return "TCP"
+	case strings.Contains(text, "udp "), strings.Contains(text, "udp:"):
+		return "UDP"
+	case strings.Contains(text, "tunnel is down"), strings.Contains(text, "wireguard handshake"):
+		return "Tunnel"
+	case strings.Contains(text, "http status"), strings.Contains(text, "response status"):
+		return "Target"
+	}
+	return ""
+}
+
+func classifyFailure(errText string) FailureReason {
+	text := strings.ToLower(errText)
+	switch {
+	case strings.Contains(text, "timeout"), strings.Contains(text, "timed out"), strings.Contains(text, "deadline exceeded"):
 		return FailureReason{Kind: FailureNoAnswer}
 	case strings.Contains(text, "connection refused"):
 		return FailureReason{Kind: FailureRefused}
 	case strings.Contains(text, "connection reset"):
 		return FailureReason{Kind: FailureReset}
-	case strings.Contains(text, "no such host") || strings.Contains(text, "nxdomain") || strings.Contains(text, "lookup"):
+	case strings.Contains(text, "no such host") || strings.Contains(text, "nxdomain"):
 		return FailureReason{Kind: FailureNoSuchName}
-	case strings.Contains(text, "network is unreachable") || strings.Contains(text, "no route to host"):
-		if exit != "" && exit != "direct" {
-			return FailureReason{Kind: FailureTunnelDown}
-		}
-		return FailureReason{Kind: FailureOther, Other: errText}
+	case strings.Contains(text, "tunnel is down"):
+		return FailureReason{Kind: FailureTunnelDown}
 	}
 	return FailureReason{Kind: FailureOther, Other: errText}
 }

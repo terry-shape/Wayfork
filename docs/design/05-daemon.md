@@ -81,6 +81,7 @@ struct TrafficSnapshot: Codable {
     var interval: TimeInterval                 // seconds covered by the rates
     var tunnels: [String: TrafficCounters]     // by tunnel id (OpenVPN and VLESS alike)
     var direct: TrafficCounters
+    var rules: [String: TrafficCounters]?     // by matched rule UUID; nil for older helpers
 }
 struct TrafficCounters: Codable {
     var downBytesPerSecond: Double; var upBytesPerSecond: Double
@@ -237,6 +238,35 @@ drop the exec.
 
 ## Traffic sampling (F9)
 
+### Per-rule rates (2026-11-08)
+
+Settings > Rules reuses the same sample and polling cadence. F24 generates a distinct
+`rules-r-<UUID>` rule-set for every user row. The pinned sing-box 1.13.19 exposes the
+matched route in each connection's `rule` field, for example:
+`network=tcp rule_set=rules-r-<UUID> => route(direct)`. This was verified with the bundled
+binary using a loopback-only mixed inbound and streaming HTTP response; no TUN or running
+Wayfork instance is needed. Upstream serialization is in
+[TrackerMetadata.MarshalJSON](https://github.com/SagerNet/sing-box/blob/v1.13.19/experimental/clashapi/trafficontrol/tracker.go).
+
+`ClashConnection.ruleID` accepts only the generated single-rule-set route shape (optionally
+narrowed to TCP or UDP). Built-in, final, legacy grouped and unfamiliar route strings are
+not assigned to a user rule. Do not infer identity from destination metadata or selected
+exit: overlapping app/domain rules and multiple lists can share the same exit.
+
+`TrafficAccumulator` aggregates the same connection byte deltas by rule UUID in its existing
+pass. If a live connection changes its route, only the new interval's bytes count toward
+the new rule. Counter rollback starts a new lifetime. Idle/closed rules retain totals and
+have zero rates; engine restart retains totals; Turn Off clears them. The optional `rules`
+dictionary crosses XPC without connection metadata. Older helpers omit it and the UI shows
+dashes rather than fabricated zeroes. Existing three-second freshness handling also applies.
+
+These are sampled payload rates, not billing totals: connections entirely between polls,
+and bytes after the final observation before a connection closes, may be missed. Per-rule
+counting adds one dictionary aggregation per attributed connection and no extra requests,
+timers, packet inspection or rule matching. Per-exit counters keep their existing semantics.
+
+### Shared sampler
+
 Per-tunnel rates come from sing-box's Clash API (`with_clash_api` is in the pinned build),
 which counts bytes per connection for every outbound — OpenVPN (`direct` bound to `utun10N`)
 and VLESS alike. Interface counters would only cover OpenVPN, so one mechanism serves both.
@@ -325,14 +355,20 @@ runs and the Clash API is up:
   prober only updates its map, the sampler copies it), so the app has one subscription
   and one staleness rule. Reconnect / Retry from the card resets the streak so the state
   is re-evaluated at once rather than after three more rounds.
-- A round is skipped while an `apply` or `stop` is in flight; a sing-box restart clears
-  the histories.
-- **On-demand Probe** (07-rule-testing.md; lands together with the L2 tester, not with
-  M9): `probe(host:, via:)` is a new XPC call —
-  `GET /proxies/<tag>/delay?url=https://<host>/&timeout=10000` once, result or error
-  returned in the reply, nothing stored. The tag is the exit the resolver named (`t-<id>`,
-  `g-<id>`, or `direct` — sing-box lists `direct` under `/proxies` too). The daemon
-  refuses hosts that are not valid hostnames and rate-limits the call to one in flight.
+- A round is skipped while an `apply` or `stop` is in flight. A sing-box restart keeps
+  existing tunnel histories (dropping tunnels that left the plan), immediately probes only
+  tunnels without a sample yet, re-applies *first live* selectors, and resumes the regular
+  interval; only Turn Off (`reset`) clears every history.
+- **On-demand Probe** (07-rule-testing.md, implemented on macOS XPC and Windows named-pipe
+  IPC): `probe(ProbeRequest(host, exitTag)) → ProbeResult` runs one
+  `GET /proxies/<tag>/delay?url=https://<host>/&timeout=10000` on a dedicated loopback
+  client (`onDemandTimeout = 10 s`), returning `milliseconds` (plus `activeMember` from
+  `GET /proxies/g-<id>` for groups) or `ProbeErrorKind` (`invalidHost`, `invalidExit`,
+  `notRunning`, `busy`, `timeout`, `failed`) in the reply, with nothing stored. The tag is
+  the resolved exit (`t-<id>`, `g-<id>`, or `direct` — sing-box lists `direct` under
+  `/proxies` too). The daemon refuses hosts that are not concrete hostnames, rejects
+  inactive/unknown exit tags, rate-limits the call to one in flight, and logs only at
+  `debug` without the host.
 - **Privacy**: the probe target is a fixed constant; the on-demand probe sends the host
   the user typed into the tester and nothing else.
 

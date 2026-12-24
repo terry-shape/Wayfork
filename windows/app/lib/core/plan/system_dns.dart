@@ -1,4 +1,5 @@
 import 'package:collection/collection.dart';
+import 'package:wayfork/core/model/settings.dart';
 import 'package:wayfork/core/support/windows_adapters.dart';
 
 /// The system resolvers as the plan builder sees them: the resolvers, default
@@ -34,6 +35,22 @@ final class SystemDnsSnapshot {
   /// replaced and restored later just like DHCP entries.
   List<String> effectiveServers(String? overrideAddress) =>
       overrideAddress == null ? [...servers] : [overrideAddress];
+
+  /// The override hides DHCP changes from effectiveServers. The first network
+  /// resolver still drives dns-direct, even when the gateway stays the same.
+  bool requiresApply(
+    SystemDnsSnapshot previous, {
+    required String? overrideAddress,
+    required DirectDNS directDNS,
+  }) =>
+      router != previous.router ||
+      primaryService != previous.primaryService ||
+      !const ListEquality<String>().equals(
+        effectiveServers(overrideAddress),
+        previous.effectiveServers(overrideAddress),
+      ) ||
+      (directDNS is DirectDNSSystem &&
+          networkServers.firstOrNull != previous.networkServers.firstOrNull);
 
   /// Effective resolvers that may be routed into the TUN. The gateway is never
   /// carved out because a TUN host route for it breaks every outbound dial.

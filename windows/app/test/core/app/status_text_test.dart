@@ -267,11 +267,16 @@ void main() {
 
   test('summary and cards with a default tunnel (F8)', () {
     final sample = SampleStore();
-    var store = sample.store.copyWith(
+    final destination = sample.store.ensureList(const RuleTargetDirect());
+    var store = destination.store.copyWith(
       defaultTunnelID: sample.home.id,
       rules: [
         ...sample.store.rules,
-        Rule(pattern: 'bank.example.org', target: const RuleTargetDirect()),
+        Rule(
+          pattern: 'bank.example.org',
+          target: const RuleTargetDirect(),
+          listID: destination.listID,
+        ),
       ],
     );
     // 5 active tunnel rules, 3 of them outside Home.
@@ -576,8 +581,28 @@ void main() {
         reason: 'refused',
         via: 'Work',
       ),
-      'Showing lines for a.example · 3 tries, all refused · went Work',
+      'Showing lines for a.example · 3 tries · latest refused via Work',
     );
     expect(FailedText.flyoutLine(3), "3 sites can't be reached");
+    final old = FailedHost(
+      host: 'example.invalid',
+      exit: 'direct',
+      reason: const FailureReason(FailureKind.noAnswer),
+      lastSeen: since,
+    );
+    expect(old.toJson().containsKey('stage'), isFalse);
+    expect(FailedText.summary(FailedHost.fromJson(old.toJson())), 'no answer');
+    final tls = FailedHost.fromJson({...old.toJson(), 'stage': 'TLS'});
+    expect(FailedText.summary(tls), 'TLS timed out');
+    expect(tls.toJson()['stage'], 'TLS');
+    final cert = FailedHost.fromJson({
+      ...tls.toJson(),
+      'reason': const FailureReason(
+        FailureKind.other,
+        detail: 'x509: private-marker',
+      ).toJson(),
+    });
+    expect(FailedText.summary(cert), 'TLS certificate error');
+    expect(FailedText.empty(since: null), 'No failures recorded.');
   });
 }

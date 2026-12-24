@@ -47,6 +47,7 @@ final class TrayController {
   Timer? _timer;
   bool _refreshing = false;
   bool _refreshAgain = false;
+  bool _menuOpen = false;
   String? _icon;
   String? _toolTip;
   List<TrayMenuEntry>? _menu;
@@ -54,7 +55,7 @@ final class TrayController {
   Future<void> start() async {
     await backend.start(
       onActivate: () => unawaited(window.toggle()),
-      onMenuRequested: _showMenu,
+      onMenuRequested: () => unawaited(_showMenu()),
       onCommand: (command) => unawaited(run(command)),
     );
     await refresh();
@@ -62,8 +63,8 @@ final class TrayController {
     _timer = Timer.periodic(refreshInterval, (_) => unawaited(refresh()));
   }
 
-  /// Pushes icon, tooltip and menu when they changed. Serialised: the backend
-  /// is asynchronous and the model can notify while a push is in flight.
+  /// Pushes icon and tooltip changes serially. The model can notify while a
+  /// push is in flight. Only [_showMenu] updates the native menu.
   ///
   /// A shell that refuses the icon (`Shell_NotifyIcon` fails while Explorer is
   /// restarting, or there is no shell at all) is logged and forgotten: the app
@@ -93,7 +94,6 @@ final class TrayController {
   void _forget() {
     _icon = null;
     _toolTip = null;
-    _menu = null;
   }
 
   Future<void> _push() async {
@@ -115,12 +115,19 @@ final class TrayController {
       _toolTip = toolTip;
       await backend.setToolTip(toolTip);
     }
+  }
+
+  /// Labels carry live latencies. Compare snapshots only on right click.
+  Future<void> _pushMenu() async {
     final menu = TrayMenu.build(model);
     final previous = _menu;
-    if (previous == null || !TrayMenu.entryEquality.equals(previous, menu)) {
-      _menu = menu;
-      await backend.setMenu(menu);
+    if (previous != null && TrayMenu.entryEquality.equals(previous, menu)) {
+      return;
     }
+    // A failed replacement invalidates the plugin's previous command IDs.
+    _menu = null;
+    await backend.setMenu(menu);
+    _menu = menu;
   }
 
   String _toolTipText() {
@@ -130,17 +137,31 @@ final class TrayController {
         : '${text.substring(0, toolTipLimit - 1)}…';
   }
 
-  void _showMenu() {
-    // The menu is already current; refresh() only pushes on a change.
-    unawaited(
-      refresh().then((_) => backend.popUpMenu()).catchError((Object error) {
-        model.logs.app(LogLevel.warning, 'tray menu: $error');
-      }),
-    );
+  Future<void> _showMenu() async {
+    // popUpMenu() completes when the menu closes. Replacing the menu while
+    // it is open would invalidate the command IDs of the visible items.
+    if (_menuOpen) return;
+    _menuOpen = true;
+    try {
+      await refresh();
+      await _pushMenu();
+      await backend.popUpMenu();
+    } on Object catch (error) {
+      model.logs.app(LogLevel.warning, 'tray menu: $error');
+    } finally {
+      _menuOpen = false;
+    }
   }
 
   Future<void> run(TrayCommand command) async {
     switch (command) {
+      case TrayCommandListRoute(:final listID, :final target):
+        await model.setListTarget(listID, target);
+      case TrayCommandUndoList():
+        await model.undoListRoute();
+      case TrayCommandShowRules():
+        navigator.go(AppPage.rules);
+        await window.showAndFocus();
       case TrayCommandToggle():
         await model.toggle();
       case TrayCommandOpenWindow():

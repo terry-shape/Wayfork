@@ -8,6 +8,8 @@ import 'package:wayfork/app/model/app_alert.dart';
 import 'package:wayfork/app/services/launch_at_login.dart';
 import 'package:wayfork/app/services/log_center.dart';
 import 'package:wayfork/app/services/notifier.dart';
+import 'package:wayfork/app/services/rule_list_preferences.dart';
+import 'package:wayfork/core/model/rule_list.dart';
 import 'package:wayfork/core/app/feature_text.dart';
 import 'package:wayfork/core/app/global_state.dart';
 import 'package:wayfork/core/app/import_export.dart';
@@ -16,6 +18,7 @@ import 'package:wayfork/core/app/recovery_backoff.dart';
 import 'package:wayfork/core/app/rule_editing.dart';
 import 'package:wayfork/core/app/status_text.dart';
 import 'package:wayfork/core/app/traffic_format.dart';
+import 'package:wayfork/core/diagnostics/connection_check.dart';
 import 'package:wayfork/core/ipc/payloads.dart';
 import 'package:wayfork/core/ipc/runtime_plan.dart';
 import 'package:wayfork/core/ipc/service_client.dart';
@@ -52,10 +55,13 @@ part 'app_model_exits.dart';
 part 'app_model_features.dart';
 part 'app_model_groups.dart';
 part 'app_model_import_export.dart';
+part 'app_model_probe.dart';
+part 'app_model_connection_check.dart';
 part 'app_model_rules.dart';
+part 'app_model_lists.dart';
 part 'app_model_tunnels.dart';
 
-/// Resolves OpenVPN server names to IPv4 addresses for the direct route rule.
+/// Resolves external server names for host routes. WireGuard resolves at handshake time.
 typedef HostResolve =
     Future<Map<String, List<String>>> Function(Iterable<String> hosts);
 
@@ -90,8 +96,10 @@ final class AppModel extends ChangeNotifier {
 
     /// H2: the waits between automatic re-applies after the engine failed.
     List<Duration>? recoveryDelays,
+    RuleListPreferences? listPreferences,
     this._now = DateTime.now,
-  }) : _recovery = RecoveryBackoff(delays: recoveryDelays),
+  }) : listPreferences = listPreferences ?? RuleListPreferences(),
+       _recovery = RecoveryBackoff(delays: recoveryDelays),
        _client = client,
        _launchAtLogin = launchAtLogin ?? InMemoryLaunchAtLogin(),
        _installDirFallback =
@@ -146,6 +154,12 @@ final class AppModel extends ChangeNotifier {
   final _subscriptions = <StreamSubscription<Object?>>[];
   final _actions = StreamController<AppAction>.broadcast();
 
+  final RuleListPreferences listPreferences;
+  ListRouteUndo? _listUndo;
+  Timer? _listUndoTimer;
+  int _listRouteRevision = 0;
+  ListRouteUndo? get listRouteUndo => _listUndo;
+
   // State
 
   Store _store = Store.empty;
@@ -160,6 +174,15 @@ final class AppModel extends ChangeNotifier {
   String? _lastServiceProblem;
   DaemonInfo? _serviceInfo;
   TrafficSnapshot? _traffic;
+
+  /// Last known per-tunnel latency (F14), preserved across brief sing-box
+  /// restarts so toggling one tunnel does not blank the others.
+  Map<String, LatencySample> _cachedLatency = const {};
+  String? _activeProbeKey;
+  final Map<String, HostProbeState> _probeStates = {};
+  BatchProbeProgress? _batchProbe;
+  int _batchProbeToken = 0;
+  int _probeVersion = 0;
 
   /// F20: samples of `traffic.exits`, oldest first, trimmed to a bit over
   /// the ring window — answers *Last 5 min*.
@@ -196,6 +219,7 @@ final class AppModel extends ChangeNotifier {
   Timer? _pruneTimer;
   Timer? _trafficStaleTimer;
   SystemDnsSnapshot? _appliedSystemDNS;
+  DateTime? _lastNetworkChange;
   ({DateTime at, List<LocalNetwork> networks})? _localNetworksCache;
 
   Store get store => _store;
@@ -207,6 +231,14 @@ final class AppModel extends ChangeNotifier {
   bool get desiredOn => _desiredOn;
   ServiceClientState get serviceState => _serviceState;
   DaemonInfo? get serviceInfo => _serviceInfo;
+
+  /// True while sing-box is restarting under an active session (e.g. toggling
+  /// a tunnel).
+  bool get isEngineRestarting =>
+      _desiredOn &&
+      _transition is! AppTransitionStopping &&
+      (_status?.engine is EngineStateStopped ||
+          _status?.engine is EngineStateStarting);
 
   /// Latest traffic sample (F9); null while off and when no sample arrived
   /// for [trafficStaleAfter], so the UI shows `—` instead of stale figures.
@@ -282,8 +314,14 @@ final class AppModel extends ChangeNotifier {
   /// reported one, else next to this executable.
   String get installDir => _serviceInfo?.installPath ?? _installDirFallback;
 
-  Map<String, List<RuleIssue>> get ruleIssues =>
-      RuleValidator.validate(_store, localNetworks: _cachedLocalNetworks);
+  Map<String, List<RuleIssue>> get ruleIssues => RuleValidator.validate(
+    _store,
+    localNetworks: _cachedLocalNetworks,
+    routedExitIDs: RuleValidator.availableExitIDs(
+      _store,
+      missingSecrets: _missingSecrets,
+    ),
+  );
 
   /// The machine's own networks for the "covers your LAN" chip (F11), looked
   /// up at most every 10 s — [ruleIssues] is evaluated per row render.
@@ -463,9 +501,24 @@ final class AppModel extends ChangeNotifier {
     if (_bootstrapped) return;
     _bootstrapped = true;
     logs.app(LogLevel.info, 'Wayfork $appVersion starting');
+    var canPruneOrphans = false;
     try {
       final result = await _repository.load();
       _store = result.store;
+      canPruneOrphans = result.corruptBackup == null;
+      final migrationSummary = result.migrationSummary;
+      if (migrationSummary != null) {
+        logs.app(LogLevel.info, migrationSummary);
+        _alert(
+          AppAlert(
+            title: 'Rules organized into lists',
+            message: migrationSummary,
+            action: result.migrationBackup == null
+                ? null
+                : AppAction.revealFile(result.migrationBackup!.path),
+          ),
+        );
+      }
       final backup = result.corruptBackup;
       if (backup != null) {
         logs.app(
@@ -504,10 +557,12 @@ final class AppModel extends ChangeNotifier {
       logs.app(LogLevel.error, 'cannot load store: $error');
     }
     await _healAppRules();
-    try {
-      await _secrets.removeOrphans(_store);
-    } on Object catch (error) {
-      logs.app(LogLevel.warning, 'cannot prune orphaned secrets: $error');
+    if (canPruneOrphans && !_persistenceDisabled) {
+      try {
+        await _secrets.removeOrphans(_store);
+      } on Object catch (error) {
+        logs.app(LogLevel.warning, 'cannot prune orphaned secrets: $error');
+      }
     }
     await recomputeMissingSecrets();
     logs.minimumLevel = _store.settings.logLevel;
@@ -840,7 +895,13 @@ final class AppModel extends ChangeNotifier {
     if (status.resolverOverride != old?.resolverOverride) {
       _logResolverOverride(status.resolverOverride, old?.resolverOverride);
     }
-    if (!status.engine.isRunning) _clearTraffic();
+    if (!status.engine.isRunning) {
+      final keepLatency =
+          _desiredOn &&
+          _transition is! AppTransitionStopping &&
+          status.engine is! EngineStateFailed;
+      _clearTraffic(keepLatency: keepLatency);
+    }
     if (_transition is AppTransitionStarting &&
         globalState != const GlobalState.starting()) {
       _startingTimer?.cancel();
@@ -937,19 +998,24 @@ final class AppModel extends ChangeNotifier {
   void _handleTraffic(TrafficSnapshot snapshot) {
     if (!_desiredOn || _status?.engine.isRunning != true) return;
     _traffic = snapshot;
+    _cachedLatency = snapshot.latency;
     recordExitsSample(snapshot);
     _trafficStaleTimer?.cancel();
     _trafficStaleTimer = Timer(trafficStaleAfter, () {
-      _traffic = null;
+      _clearTraffic();
       notifyListeners();
     });
     notifyListeners();
   }
 
-  void _clearTraffic() {
+  void _clearTraffic({bool keepLatency = false}) {
     _trafficStaleTimer?.cancel();
     _trafficStaleTimer = null;
     _traffic = null;
+    if (!keepLatency) {
+      _cachedLatency = const {};
+      _clearAllProbes();
+    }
   }
 
   /// F12: the service's hold on the system resolver, as it changes.
@@ -1027,11 +1093,17 @@ final class AppModel extends ChangeNotifier {
   /// re-apply while on.
   Future<void> update(Store Function(Store store) mutate) async {
     final changed = mutate(_store);
+    changed.validateMembership();
     if (changed == _store) return;
     final tunnelsChanged = !const ListEquality<Tunnel>().equals(
       changed.tunnels,
       _store.tunnels,
     );
+    if (_store.lists.any((old) => changed.list(old.id)?.target != old.target)) {
+      _listRouteRevision++;
+      _listUndoTimer?.cancel();
+      _listUndo = null;
+    }
     _store = changed;
     if (!_persistenceDisabled) _repository.save(changed);
     if (tunnelsChanged) await recomputeMissingSecrets();
@@ -1086,13 +1158,14 @@ final class AppModel extends ChangeNotifier {
     final override = _resolverOverrideAddress;
     final applied = _appliedSystemDNS;
     if (applied != null &&
-        const ListEquality<String>().equals(
-          snapshot.effectiveServers(override),
-          applied.effectiveServers(override),
-        ) &&
-        snapshot.router == applied.router) {
+        !snapshot.requiresApply(
+          applied,
+          overrideAddress: override,
+          directDNS: _store.settings.directDNS,
+        )) {
       return;
     }
+    if (applied != null) _lastNetworkChange = DateTime.now();
     logs.app(
       LogLevel.info,
       'system DNS changed: ${snapshot.effectiveServers(override).join(', ')} '
@@ -1153,7 +1226,7 @@ final class AppModel extends ChangeNotifier {
       );
       return;
     }
-    final hosts = HostResolver.openVPNHosts(_store);
+    final hosts = HostResolver.serverHosts(_store);
     final resolved = await _resolveHosts(hosts);
     for (final host in hosts) {
       if (resolved[host] == null) {
@@ -1165,7 +1238,6 @@ final class AppModel extends ChangeNotifier {
     }
     final systemDNS = _systemDns();
     final override = _resolverOverrideAddress;
-    _appliedSystemDNS = systemDNS;
     for (final resolver in systemDNS.unroutable(overrideAddress: override)) {
       logs.app(
         LogLevel.warning,
@@ -1205,6 +1277,8 @@ final class AppModel extends ChangeNotifier {
     if (!_desiredOn || !_client.isConnected) return;
     try {
       final reply = await _client.apply(result.plan);
+      // A rejected plan must not suppress a retry of the same DHCP update.
+      if (reply.ok) _appliedSystemDNS = systemDNS;
       final error = reply.error;
       if (!reply.ok && error != null) _handleApplyError(error);
     } on ServiceException catch (error) {
@@ -1346,6 +1420,7 @@ final class AppModel extends ChangeNotifier {
     _pulseTimer?.cancel();
     _pruneTimer?.cancel();
     _trafficStaleTimer?.cancel();
+    _listUndoTimer?.cancel();
     unawaited(_actions.close());
     super.dispose();
   }

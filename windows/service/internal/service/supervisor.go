@@ -224,6 +224,40 @@ func (s *Supervisor) Reconnect(_ context.Context, id string) core.ApplyResult {
 	return core.ApplySuccess()
 }
 
+// Probe implements ipc.Handler: one on-demand HTTPS delay probe through request.ExitTag.
+func (s *Supervisor) Probe(ctx context.Context, request core.ProbeRequest) core.ProbeResult {
+	endpoint, running := s.engine.ActiveEndpoint()
+	if !running {
+		return core.ProbeFailure(core.ProbeErrorNotRunning, "Wayfork is not running")
+	}
+	s.mu.Lock()
+	plan := s.plan
+	s.mu.Unlock()
+	if plan == nil {
+		return core.ProbeFailure(core.ProbeErrorNotRunning, "Wayfork is not running")
+	}
+	connected := make(map[string]bool)
+	for _, id := range s.probeTargets() {
+		connected[id] = true
+	}
+	groupOutbounds := plan.SingBox.GroupOutbounds()
+	routedGroups := make(map[string]bool, len(groupOutbounds))
+	for id := range groupOutbounds {
+		routedGroups[id] = true
+	}
+	validated, errKind := core.ValidateProbeRequest(request, connected, routedGroups)
+	if errKind != "" {
+		if errKind == core.ProbeErrorInvalidExit {
+			if id, ok := core.TunnelIDFromOutboundTag(request.ExitTag); ok && contains(plan.RoutedTunnelIDs(), id) {
+				return core.ProbeFailure(core.ProbeErrorInvalidExit, "tunnel is not connected")
+			}
+			return core.ProbeFailure(core.ProbeErrorInvalidExit, "exit is not active")
+		}
+		return core.ProbeFailure(errKind, "")
+	}
+	return s.sampler.Prober().ProbeHost(ctx, validated, endpoint)
+}
+
 // probeTargets lists the tunnels the prober measures: routed by the plan, and connected
 // when OpenVPN (F14).
 func (s *Supervisor) probeTargets() []string {
@@ -232,9 +266,13 @@ func (s *Supervisor) probeTargets() []string {
 	if s.plan == nil {
 		return nil
 	}
+	openVPN := make(map[string]bool, len(s.plan.OpenVPN))
+	for _, runtime := range s.plan.OpenVPN {
+		openVPN[runtime.ID] = true
+	}
 	targets := []string{}
 	for _, id := range s.plan.RoutedTunnelIDs() {
-		if _, hasSession := s.sessions[id]; hasSession {
+		if openVPN[id] {
 			if state, ok := s.status.Tunnels[id]; !ok || state.Kind != core.TunnelConnected {
 				continue
 			}
@@ -402,6 +440,12 @@ func (s *Supervisor) performApply(ctx context.Context, plan core.RuntimePlan) co
 		if actions.SingBox.Kind == core.SingBoxRestart {
 			s.engine.Stop()
 		}
+		// Publish the plan before engine.Start so the prober's initial round sees the
+		// new routed tunnels and groups immediately.
+		s.mu.Lock()
+		planCopy := plan
+		s.plan = &planCopy
+		s.mu.Unlock()
 		s.updateStatus(func(status *core.RuntimeStatus) { status.ProxyPortInUse = []string{} })
 		if err := s.engine.Start(ctx); err != nil {
 			// F17: a local proxy port another program holds — start once more without

@@ -7,7 +7,7 @@ reviewed change to the product.
 
 | Path | What | Producer / consumers |
 |------|------|----------------------|
-| `singbox/<variant>/input.json` | Generator input: `store` (the `store.json` v2 document), the per-kind secret maps (`vlessUUIDs`, and from F13 `wireGuardKeys`, `passwords`, `vmessUUIDs`), `openVPNBinaryPath`, `resolvedServerAddresses`, `systemDNSServers`, `networkResolvers` | Written by `SingBoxGeneratorTests.generatedConfigMatchesGoldenFiles` in update mode; replayed by the Dart generator tests; the Go plan/validator tests read `two-tunnels` and its rule-sets |
+| `singbox/<variant>/input.json` | Generator input: `store` (the `store.json` v4 document), the per-kind secret maps (`vlessUUIDs`, and from F13 `wireGuardKeys`, `passwords`, `vmessUUIDs`), `openVPNBinaryPath`, `resolvedServerAddresses`, `systemDNSServers`, `networkResolvers` | Written by `SingBoxGeneratorTests.generatedConfigMatchesGoldenFiles` in update mode; replayed by the Dart generator tests; the Go plan/validator tests read `two-tunnels` and its rule-sets |
 | `singbox/<variant>/sing-box.json`, `rules-*.json` | Expected `sing-box.json` and rule-set files for that input, byte for byte | Same test, plus `sing-box check` runs on macOS (`TrafficTests`) and Windows |
 | `ovpn/*.ovpn`, `*.expected.ovpn` | OpenVPN profile importer samples (placeholder keys only) | `OpenVPNConfigParserTests`, Dart parser tests |
 | `vless/links.json` | VLESS links every client accepts (with the parse result) or rejects | `VLESSURIParserTests`, Dart parser tests |
@@ -19,6 +19,8 @@ reviewed change to the product.
 | `xray/<variant>/{input.json, sing-box.json, xray-<id>.json}` | XHTTP stage 3: a plan built from `input.json` — the `sing-box.json` with the `socks` outbound to a loopback xray port, and the config of each `xray` process. Swift-only until the Windows twin (stage W): Dart and Go do not enumerate this directory, and `fixtures/singbox/` must not gain XHTTP variants | `XHTTPPlanTests` (golden comparison, plus `xray run -test` and `sing-box check` on the pinned binaries) |
 | `clash/connections.json` | A `GET /connections` sample from sing-box's Clash API | `TrafficTests`, `RuleSetSelectorsTests`, Go traffic tests |
 | `logs/sing-box-1.13.19.log` | Raw stdout lines of the pinned sing-box at `log.level: info` (timestamped, connection ids ANSI-coloured as printed), anonymised from a live run on 2026-09-19: a direct TCP connection, a tunnel TCP connection that times out, one that succeeds with the repeated outbound line, a UDP flow, a refused direct connection, DNS lines. The shapes F19/F20 parse | `FailedConnectionsTests`, `SingBoxLogTests`, Go `failed` tests |
+| `wayforkctl/catalog.json` | F25 machine-readable operation catalog (`FC-001`..`FC-135`) matching `docs/roadmap/wayforkctl-operations.md` and embedded in `ControlCatalogJSON.swift` | `ControlCatalog`, Swift contract tests, future Go CLI parity |
+| `wayforkctl/capabilities/mixed-versions.json` | F25 mixed-version negotiation and refusal vectors (new/old CLI, old/new app, helper mismatch, stale PATH binary, app not running, unsupported write modifiers) | `ControlCapabilities` / AssistantContract tests |
 
 Regenerating the recorded results after an intentional change:
 
@@ -26,8 +28,9 @@ Regenerating the recorded results after an intentional change:
 WAYFORK_UPDATE_GOLDEN=1 swift test --package-path macos/WayforkCore
 ```
 
-then review the diff. Rule ids in `input.json` are renumbered (`…-0000000001NN`) because
-they never reach the output; `openVPNBinaryPath` is the macOS bundle path and appears
+then review the diff. F24 emits one `rules-r-<row UUID>.json` per active row, plus
+`rules-direct.json` for built-in local names. Stable row IDs (`…-0000000001NN`) and list
+IDs are assigned before generation because IDs now reach the output; `openVPNBinaryPath` is the macOS bundle path and appears
 verbatim in `sing-box.json` — the Dart generator takes the path as input like the Swift one,
 and its golden test replays `input.json` with the macOS platform flavour (`utun` names)
 so the comparison is byte for byte. Never put real servers, UUIDs or keys
@@ -39,5 +42,18 @@ secrets, since the pattern is written down here.
 
 New golden variants added by F13: `singbox/wireguard` (one WireGuard tunnel, peer by IP),
 `singbox/proxy-links` (one tunnel of each link kind), `singbox/default-wireguard` (a
-WireGuard tunnel as the default, DNS through the endpoint, peer by name so the
-`domain_resolver` fallback is covered — see design/04-tunnels.md).
+WireGuard tunnel as the default with a named peer). The `wireguard-ddns` case keeps
+the peer hostname despite a stale IP in the input and covers tunnel and group routes
+and proxy ports with separate peer and destination resolvers.
+
+F24 compatibility reference: `legacy-f23/singbox/` is an immutable copy of the 22
+pre-F24 schema-3 inputs and output sets. Do not regenerate it. Swift replays these inputs
+as schemas 1/2/3 and compares route/DNS outcomes after migration. The frozen test-only F23
+runtime builder is the authority for secret-availability witnesses: it disables missing
+secrets before validation. Only legacy duplicates enter paused migration archives;
+shadowed rows remain in normal split lists for that same runtime fallback behavior.
+
+`f24-ordered-lists`, `f24-follow-direct` and `f24-follow-tunnel` cover native schema-4
+order, pins and follow-default rather than migrated stores. The current Swift fixtures
+intentionally require the coordinated Dart/Go F24 stage before cross-platform replay;
+there is no intermediate cross-platform release.

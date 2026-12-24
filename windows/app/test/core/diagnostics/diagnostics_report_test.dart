@@ -5,6 +5,8 @@ import 'package:wayfork/core/diagnostics/diagnostics_report.dart';
 import 'package:wayfork/core/diagnostics/zip_writer.dart';
 import 'package:wayfork/core/ipc/payloads.dart';
 
+import 'zip_reader.dart';
+
 String textOf(List<ZipEntry> entries, String name) =>
     utf8.decode(entries.firstWhere((entry) => entry.name == name).bytes);
 
@@ -82,6 +84,31 @@ void main() {
       textOf(kept, 'wayfork-diagnostics/store.json'),
       allOf(contains('vpn.example.com'), contains('<redacted>')),
     );
+  });
+
+  test('neither address setting exports WireGuard peer secrets', () {
+    const config =
+        '{"endpoints":[{"private_key":"private-marker","peers":['
+        '{"address":"peer.example.invalid","pre_shared_key":"psk-marker"},'
+        '{"address":"192.0.2.8","pre_shared_key":"second-marker"}]}]}';
+    for (final include in [false, true]) {
+      final entries = DiagnosticsReport.entries(
+        DiagnosticsInput(
+          systemReport: '',
+          storeJSON: '{}',
+          singBoxConfig: config,
+          includeServerAddresses: include,
+        ),
+      );
+      final files = unzip(ZipWriter.build(entries, modified: DateTime(2026)));
+      for (final bytes in files.values) {
+        expect(utf8.decode(bytes), isNot(contains('-marker')));
+      }
+      final json = utf8.decode(files['wayfork-diagnostics/sing-box.json']!);
+      expect('<redacted>'.allMatches(json).length, 3);
+      expect(json.contains('peer.example.invalid'), include);
+      expect(json.contains('192.0.2.8'), include);
+    }
   });
 
   test('a document that is not JSON any more is noted, not dropped', () {

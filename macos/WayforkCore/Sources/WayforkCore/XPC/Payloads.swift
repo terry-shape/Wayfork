@@ -252,6 +252,9 @@ public struct TrafficSnapshot: Codable, Sendable, Hashable {
     public var tunnels: [String: TrafficCounters]
     /// Everything that bypasses the tunnels.
     public var direct: TrafficCounters
+    /// Rates by matched user rule UUID. Nil means an older daemon without this capability;
+    /// an empty dictionary is a supported sample with no attributed traffic.
+    public var rules: [String: TrafficCounters]?
     /// Latency probes by tunnel id (F14); only tunnels the prober has looked at. Absent in
     /// a payload from a build that predates it.
     public var latency: [String: LatencySample]
@@ -277,12 +280,13 @@ public struct TrafficSnapshot: Codable, Sendable, Hashable {
         direct: TrafficCounters, latency: [String: LatencySample] = [:],
         recentHosts: [RecentHost] = [], groups: [String: GroupState] = [:],
         blockedToday: Int? = nil, failedHosts: [FailedHost] = [],
-        exits: [String: ExitStats] = [:]
+        exits: [String: ExitStats] = [:], rules: [String: TrafficCounters]? = nil
     ) {
         self.sampledAt = sampledAt
         self.interval = interval
         self.tunnels = tunnels
         self.direct = direct
+        self.rules = rules
         self.latency = latency
         self.recentHosts = recentHosts
         self.groups = groups
@@ -293,7 +297,7 @@ public struct TrafficSnapshot: Codable, Sendable, Hashable {
 
     private enum CodingKeys: String, CodingKey {
         case sampledAt, interval, tunnels, direct, latency, recentHosts, groups, blockedToday
-        case failedHosts, exits
+        case failedHosts, exits, rules
     }
 
     public init(from decoder: Decoder) throws {
@@ -302,6 +306,7 @@ public struct TrafficSnapshot: Codable, Sendable, Hashable {
         interval = try c.decode(TimeInterval.self, forKey: .interval)
         tunnels = try c.decode([String: TrafficCounters].self, forKey: .tunnels)
         direct = try c.decode(TrafficCounters.self, forKey: .direct)
+        rules = try c.decodeIfPresent([String: TrafficCounters].self, forKey: .rules)
         latency = try c.decodeIfPresent([String: LatencySample].self, forKey: .latency) ?? [:]
         recentHosts = try c.decodeIfPresent([RecentHost].self, forKey: .recentHosts) ?? []
         groups = try c.decodeIfPresent([String: GroupState].self, forKey: .groups) ?? [:]
@@ -312,6 +317,11 @@ public struct TrafficSnapshot: Codable, Sendable, Hashable {
 
     public func counters(forTunnel id: String) -> TrafficCounters {
         tunnels[id] ?? .zero
+    }
+
+    public func counters(forRule id: UUID) -> TrafficCounters? {
+        guard let rules else { return nil }
+        return rules[id.uuidString.lowercased()] ?? .zero
     }
 }
 
@@ -357,10 +367,66 @@ public enum LatencyProbe {
     public static let url = "https://cp.cloudflare.com/generate_204"
     public static let interval: TimeInterval = 10
     public static let timeout: TimeInterval = 5
+    /// Timeout for an on-demand host probe from the Rules tester (docs/design/07-rule-testing.md).
+    public static let onDemandTimeout: TimeInterval = 10
     /// 2 minutes at `interval`.
     public static let historyLength = 12
     /// Failures in a row that mark a tunnel *unreachable*.
     public static let failureThreshold = 3
+}
+
+/// Request for an on-demand probe through a specific sing-box outbound (F14 / L2).
+public struct ProbeRequest: Codable, Sendable, Hashable {
+    public var host: String
+    public var exitTag: String
+
+    public init(host: String, exitTag: String) {
+        self.host = host
+        self.exitTag = exitTag
+    }
+}
+
+/// Failure categories returned by `ProbeResult`.
+public enum ProbeErrorKind: String, Error, Codable, Sendable, Hashable {
+    case invalidHost
+    case invalidExit
+    case notRunning
+    case busy
+    case timeout
+    case failed
+}
+
+/// Reply from an on-demand host probe (`WayforkDaemonXPC.probe`).
+public struct ProbeResult: Codable, Sendable, Hashable {
+    public var ok: Bool
+    /// Round-trip delay reported by sing-box when `ok` is true.
+    public var milliseconds: Int?
+    /// Active tunnel UUID when `exitTag` is a group (`g-<id>`) and sing-box reported `now`.
+    public var activeMember: String?
+    public var error: ProbeErrorKind?
+    public var message: String?
+
+    public init(
+        ok: Bool,
+        milliseconds: Int? = nil,
+        activeMember: String? = nil,
+        error: ProbeErrorKind? = nil,
+        message: String? = nil
+    ) {
+        self.ok = ok
+        self.milliseconds = milliseconds
+        self.activeMember = activeMember
+        self.error = error
+        self.message = message
+    }
+
+    public static func success(milliseconds: Int, activeMember: String? = nil) -> ProbeResult {
+        ProbeResult(ok: true, milliseconds: milliseconds, activeMember: activeMember)
+    }
+
+    public static func failure(_ error: ProbeErrorKind, message: String? = nil) -> ProbeResult {
+        ProbeResult(ok: false, error: error, message: message)
+    }
 }
 
 /// One domain that went the default way — direct, or through the default tunnel — with the
@@ -421,6 +487,8 @@ public struct FailedHost: Codable, Sendable, Hashable, Identifiable {
     /// never reached an outbound (a blocked lookup).
     public var exit: String
     public var reason: FailureReason
+    /// Best evidence from the latest attempt. Older daemons omit this field.
+    public var stage: String?
     /// Tries since Turn On.
     public var count: Int
     public var lastSeen: Date
@@ -430,12 +498,13 @@ public struct FailedHost: Codable, Sendable, Hashable, Identifiable {
 
     public init(
         host: String, processPath: String? = nil, exit: String, reason: FailureReason,
-        count: Int = 1, lastSeen: Date
+        stage: String? = nil, count: Int = 1, lastSeen: Date
     ) {
         self.host = host
         self.processPath = processPath
         self.exit = exit
         self.reason = reason
+        self.stage = stage
         self.count = count
         self.lastSeen = lastSeen
     }
@@ -465,5 +534,77 @@ public struct ExitStats: Codable, Sendable, Hashable {
         self.blocked = blocked
         self.lastFailure = lastFailure
         self.lastFailedAt = lastFailedAt
+    }
+}
+
+/// Request for narrowly filtered, short-lived connection observations (F25 `doctor`).
+public struct ConnectionObserveRequest: Codable, Sendable, Hashable {
+    public var target: String
+    public var processPath: String?
+    public var network: RuleNetwork?
+    public var since: Date?
+    public var expectedPlanHash: String?
+    public var minGeneration: Int?
+    public var changeId: String?
+
+    public init(
+        target: String,
+        processPath: String? = nil,
+        network: RuleNetwork? = nil,
+        since: Date? = nil,
+        expectedPlanHash: String? = nil,
+        minGeneration: Int? = nil,
+        changeId: String? = nil
+    ) {
+        self.target = target
+        self.processPath = processPath
+        self.network = network
+        self.since = since
+        self.expectedPlanHash = expectedPlanHash
+        self.minGeneration = minGeneration
+        self.changeId = changeId
+    }
+}
+
+/// Single bounded, matched runtime flow observation (never an unfiltered connection dump).
+public struct ObservedFlow: Codable, Sendable, Hashable {
+    public var exitTag: String
+    public var tunnelId: String?
+    public var groupId: String?
+    public var memberTunnelId: String?
+    public var network: String
+    public var ageMs: Int
+    public var planHash: String?
+    public var changeId: String?
+
+    public init(
+        exitTag: String,
+        tunnelId: String? = nil,
+        groupId: String? = nil,
+        memberTunnelId: String? = nil,
+        network: String,
+        ageMs: Int,
+        planHash: String? = nil,
+        changeId: String? = nil
+    ) {
+        self.exitTag = exitTag
+        self.tunnelId = tunnelId
+        self.groupId = groupId
+        self.memberTunnelId = memberTunnelId
+        self.network = network
+        self.ageMs = ageMs
+        self.planHash = planHash
+        self.changeId = changeId
+    }
+}
+
+/// Reply from `WayforkDaemonXPC.observeConnections`.
+public struct ConnectionObserveReply: Codable, Sendable, Hashable {
+    public var observed: ObservedFlow?
+    public var ambiguous: Bool
+
+    public init(observed: ObservedFlow? = nil, ambiguous: Bool = false) {
+        self.observed = observed
+        self.ambiguous = ambiguous
     }
 }

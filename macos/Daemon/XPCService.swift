@@ -113,6 +113,41 @@ final class DaemonService: NSObject, WayforkDaemonXPC, @unchecked Sendable {
         Task { reply(Self.encode(await supervisor.diagnostics())) }
     }
 
+    func probe(_ request: Data, _ reply: @escaping @Sendable (Data) -> Void) {
+        let decoded: ProbeRequest
+        do {
+            decoded = try XPCCodec.decode(ProbeRequest.self, from: request)
+        } catch {
+            reply(
+                Self.encode(
+                    ProbeResult.failure(.invalidHost, message: "undecodable probe request")))
+            return
+        }
+        let supervisor = supervisor
+        Task { reply(Self.encode(await supervisor.probe(decoded))) }
+    }
+
+    func observeConnections(
+        _ request: Data, _ reply: @escaping @Sendable (Data?, String?) -> Void
+    ) {
+        let decoded: ConnectionObserveRequest
+        do {
+            decoded = try XPCCodec.decode(ConnectionObserveRequest.self, from: request)
+        } catch {
+            reply(nil, "undecodable observeConnections request: \(error)")
+            return
+        }
+        let supervisor = supervisor
+        Task {
+            let result = await supervisor.observeConnections(decoded)
+            do {
+                reply(try XPCCodec.encode(result), nil)
+            } catch {
+                reply(nil, "cannot encode observeConnections reply: \(error)")
+            }
+        }
+    }
+
     private static func encode<T: Encodable>(_ value: T) -> Data {
         (try? XPCCodec.encode(value)) ?? Data()
     }

@@ -202,13 +202,45 @@ actor Supervisor {
         }
     }
 
+    /// On-demand HTTPS delay probe for a single host through `request.exitTag` (F14 / L2).
+    func probe(_ request: ProbeRequest) async -> ProbeResult {
+        guard let endpoint = await engine.activeEndpoint, let plan else {
+            return .failure(.notRunning, message: "Wayfork is not running")
+        }
+        let connectedTunnels = Set(probeTargets())
+        let routedGroups = Set(plan.singBox.groupOutbounds.keys)
+        switch ProbeValidation.validate(
+            request, routedTunnels: connectedTunnels, routedGroups: routedGroups
+        ) {
+        case .success(let validated):
+            return await prober.probeHost(validated, at: endpoint)
+        case .failure(.invalidExit):
+            if let id = Tunnel.tunnelID(fromOutboundTag: request.exitTag),
+                plan.routedTunnelIDs.contains(id)
+            {
+                return .failure(.invalidExit, message: "tunnel is not connected")
+            }
+            return .failure(.invalidExit, message: "exit is not active")
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
+
+    func observeConnections(_ request: ConnectionObserveRequest) async -> ConnectionObserveReply {
+        guard status.engine.isRunning, await engine.activeEndpoint != nil else {
+            return ConnectionObserveReply(observed: nil, ambiguous: false)
+        }
+        return await sampler.observeConnections(request)
+    }
+
     /// Tunnels the prober measures: routed by the plan, and connected when OpenVPN (F14).
     /// XHTTP tunnels are probed whatever their xray state: the app shows their reachability
     /// only through the probe, so a crash-looping xray must turn into "Not reachable".
     private func probeTargets() -> [String] {
         guard let plan else { return [] }
+        let openVPNIDs = Set(plan.openVPN.map(\.id))
         return plan.routedTunnelIDs.filter { id in
-            guard sessions[id] != nil else { return true }
+            guard openVPNIDs.contains(id) else { return true }
             if case .connected = status.tunnels[id] { return true }
             return false
         }
@@ -299,6 +331,9 @@ actor Supervisor {
                 if actions.singBox == .restart {
                     await engine.stop()
                 }
+                // Publish the plan before `engine.start()` so the prober's initial round
+                // sees the new routed tunnels and groups immediately.
+                self.plan = plan
                 status.proxyPortInUse = []
                 do throws(DaemonError) {
                     try await engine.start()
@@ -355,6 +390,7 @@ actor Supervisor {
 
         self.plan = plan
         status.planHash = plan.planHash
+        await sampler.setPlan(planHash: plan.planHash, generation: applyGeneration)
         await hub.setStatus(status)
         if let failure {
             return .failure(failure)
@@ -398,6 +434,7 @@ actor Supervisor {
         wipeRunDirectory()
         plan = nil
         status = .stopped
+        await sampler.setPlan(planHash: nil, generation: applyGeneration)
         await hub.setStatus(status)
         hub.post(.info, "stopped")
     }

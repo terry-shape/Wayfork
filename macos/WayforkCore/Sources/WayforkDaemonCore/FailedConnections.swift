@@ -94,7 +94,8 @@ public struct FailedConnections: Sendable, Equatable {
             let exit = Self.exitID(fromOutboundTag: failure.tag)
             remember(id) { $0.host = Self.stripPort(failure.hostPort) }
             record(
-                id, reason: Self.classify(failure.error, exit: exit), exitOverride: exit, at: date)
+                id, reason: Self.classify(failure.error), stage: Self.stage(failure.error),
+                exitOverride: exit, at: date)
         }
     }
 
@@ -206,17 +207,46 @@ public struct FailedConnections: Sendable, Equatable {
         return String(path[..<comma.lowerBound])
     }
 
-    static func classify(_ error: String, exit: String?) -> FailureReason {
+    /// Keep evidence of the failed operation separate from its cause. A DNS
+    /// lookup may itself use TCP, and a timeout alone identifies no stage.
+    static func stage(_ error: String) -> String? {
         let text = error.lowercased()
-        if text.contains("i/o timeout") || text.contains("timeout") { return .noAnswer }
-        if text.contains("connection refused") { return .refused }
-        if text.contains("connection reset") { return .reset }
-        if text.contains("no such host") || text.contains("nxdomain") || text.contains("lookup") {
-            return .noSuchName
+        if text.contains("lookup ") || text.contains("dns:") || text.contains("dns lookup")
+            || text.contains("no such host") || text.contains("nxdomain")
+            || text.contains("server misbehaving")
+        {
+            return "DNS"
+        }
+        if text.contains("tls:") || text.contains("tls ") || text.contains("x509:")
+            || text.contains("certificate")
+        {
+            return "TLS"
         }
         if text.contains("network is unreachable") || text.contains("no route to host") {
-            return exit == nil || exit == "direct" ? .other(error) : .tunnelDown
+            return "Route"
         }
+        if text.contains("tcp ") || text.contains("tcp:") { return "TCP" }
+        if text.contains("udp ") || text.contains("udp:") { return "UDP" }
+        if text.contains("tunnel is down") || text.contains("wireguard handshake") {
+            return "Tunnel"
+        }
+        if text.contains("http status") || text.contains("response status") { return "Target" }
+        return nil
+    }
+
+    static func classify(_ error: String) -> FailureReason {
+        let text = error.lowercased()
+        if text.contains("timeout") || text.contains("timed out")
+            || text.contains("deadline exceeded")
+        {
+            return .noAnswer
+        }
+        if text.contains("connection refused") { return .refused }
+        if text.contains("connection reset") { return .reset }
+        if text.contains("no such host") || text.contains("nxdomain") {
+            return .noSuchName
+        }
+        if text.contains("tunnel is down") { return .tunnelDown }
         return .other(error)
     }
 
@@ -233,7 +263,8 @@ public struct FailedConnections: Sendable, Equatable {
     }
 
     private mutating func record(
-        _ id: String, reason: FailureReason, exitOverride: String? = nil, at date: Date
+        _ id: String, reason: FailureReason, stage: String? = nil, exitOverride: String? = nil,
+        at date: Date
     ) {
         guard let info = pending[id], let host = info.host else { return }
         let exit = exitOverride ?? info.exit ?? "direct"
@@ -248,12 +279,13 @@ public struct FailedConnections: Sendable, Equatable {
             row.count += 1
             row.lastSeen = date
             row.reason = reason
+            row.stage = stage
             row.exit = exit
             rows[key] = row
         } else {
             rows[key] = FailedHost(
                 host: host, processPath: info.processPath, exit: exit, reason: reason,
-                lastSeen: date)
+                stage: stage, lastSeen: date)
             if rows.count > FailedHost.capacity,
                 let oldest = rows.min(by: { $0.value.lastSeen < $1.value.lastSeen })
             {

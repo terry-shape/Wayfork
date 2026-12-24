@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:wayfork/app/services/file_picker.dart';
 import 'package:wayfork/app/services/running_apps.dart';
@@ -14,8 +16,12 @@ final class FakeTrayBackend implements TrayBackend {
   int popUps = 0;
   int disposals = 0;
 
+  /// Holds [popUpMenu] open until completed, like a menu on screen.
+  Completer<void>? menuOpen;
+
   /// Thrown by [setIcon] when set (a shell that refuses the icon).
   Object? iconFailure;
+  Object? menuFailure;
 
   VoidCallback? _onActivate;
   VoidCallback? _onMenuRequested;
@@ -72,10 +78,17 @@ final class FakeTrayBackend implements TrayBackend {
   Future<void> setToolTip(String toolTip) async => toolTips.add(toolTip);
 
   @override
-  Future<void> setMenu(List<TrayMenuEntry> entries) async => menus.add(entries);
+  Future<void> setMenu(List<TrayMenuEntry> entries) async {
+    final failure = menuFailure;
+    if (failure != null) throw failure;
+    menus.add(entries);
+  }
 
   @override
-  Future<void> popUpMenu() async => popUps += 1;
+  Future<void> popUpMenu() async {
+    popUps += 1;
+    await menuOpen?.future;
+  }
 
   @override
   Future<void> dispose() async => disposals += 1;

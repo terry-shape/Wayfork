@@ -13,6 +13,10 @@ client (draft) has [ROADMAP-mobile.md](ROADMAP-mobile.md).
 | 2b. UI prototype | `docs/design/prototype/index.html` — static HTML mockups of every MVP screen, approved before implementation | variant B approved 2026-08-25; variant C (F14–F18 redraw) approved 2026-09-15 |
 | 3. Implementation | Task checklist in this file, ordered by dependencies | in progress |
 
+The phase approvals above predate F25. F25 Features were approved 2026-12-18 and Design
+was approved 2026-12-20 in the [full-control roadmap](roadmap/wayforkctl-full-control.md);
+Implementation (stages 3–12) is in progress.
+
 ## Phase 1 — Features
 
 Written as user scenarios. Technical details belong to Phase 2.
@@ -82,8 +86,10 @@ Written as user scenarios. Technical details belong to Phase 2.
 - The default tunnel (F8) counts everything unmatched; with a default tunnel the Direct row
   is exceptions and local names only.
 - Hovering a rate shows totals since Turn On and the number of open connections.
-- Rates are shown only for connected/ready tunnels while routing is On; nothing in Settings,
-  nothing in the menu bar. History, graphs and a menu bar readout are Later (L4, L7).
+- Tunnel rates are shown only for connected/ready tunnels while routing is On. The compact
+  Rules revision approved 2026-11-08 also shows sampled download/upload per matched user
+  rule in Settings; see `docs/roadmap/rule-traffic.md`. Nothing in the menu bar itself.
+  History, graphs and a menu bar readout are Later (L4, L7).
 
 **F10. Rules: application → tunnel** *(added 2026-08-25)*
 - A rule can name an application instead of a domain: "route Telegram via Home", "keep
@@ -357,6 +363,38 @@ approved 2026-10-03)*
   [design/03-routing.md](design/03-routing.md) § Network-narrowed rules,
   [design/09-wayforkctl.md](design/09-wayforkctl.md); stages:
   [roadmap/network-rules.md](roadmap/network-rules.md).
+
+**F24. Named rule lists** *(prototype direction approved 2026-11-07; design review pending)*
+- Group sites/apps/IP rules by purpose, with one exit menu per list in Rules and the popover;
+  switching it changes inherited rows in one apply, while explicit pinned rows keep theirs.
+- Direct exceptions first, then user list order and row order; paused lists are skipped.
+  **Same as Everything else** is an active match at its position, following the default.
+- The global fallback has its own Everything else line; Recent adds to a list; no empty
+  section per tunnel. Preserve existing exit-deletion policy.
+- Requires ordered route **and DNS** generation, model/export 4, and helper compatibility;
+  UI sorting alone cannot implement the prototype. F23's global narrowed-first precedence
+  is superseded for new list ordering. Compatibility with existing stores is a hard gate:
+  G1 selected split narrowed/broad migration lists on 2026-11-07 to preserve routes; old
+  suppressed rows remain in visible paused Previously inactive lists, with source flags.
+- Reference: [local prototype](design/prototype/rule-lists.html),
+  [stage roadmap and selected migration](roadmap/rule-lists.md). No stage accepted yet.
+
+**F25. Full control through wayforkctl** *(proposed 2026-12-17; features approved 2026-12-18; design approved 2026-12-20)*
+- A fresh assistant can discover the installed commands, explain a failed destination,
+  take one authorized action and verify or undo it without a checkout or GUI. The first
+  scenario is enabling the disabled office profile used by an existing tracker rule.
+- Cover tunnel definitions and state, ordered rules/lists/groups/defaults, settings,
+  DNS/proxies/blocking, diagnostics, backups, guide, lifecycle and recovery on both
+  platforms. Every user action has an operation or an explicit platform/human handoff.
+- Preserve guarded connectivity changes, automatic rollback and secret protection.
+  Enabling a profile and retrying an enabled one are distinct actions. OS consent,
+  credential interaction and privileged repair remain explicit human steps; destructive
+  and disruptive actions require their own authorization.
+- This extends F21; its approval and M17/WM19 history do not approve F25. Windows needs
+  control of the owning Flutter app, beyond its existing service diagnostics.
+- [Operation inventory](roadmap/wayforkctl-operations.md),
+  [stage roadmap and approval record](roadmap/wayforkctl-full-control.md); M21 / WM23.
+  **Gate:** features approved 2026-12-18; design approved 2026-12-20; implementation in progress.
 
 ### Later
 
@@ -1057,3 +1095,30 @@ Phase 1 above, § F22. Design in [design/02-ux.md](design/02-ux.md) § First-run
 - [x] General: *Welcome guide* and *Getting started card* rows. — 2026-09-25.
 - [x] Format, package tests, app build. — 2026-09-25.
 - [ ] Manual check on a fresh macOS user account (maintainer).
+
+
+### M20 — Named rule lists (F24)
+
+Stages and acceptance live in [roadmap/rule-lists.md](roadmap/rule-lists.md).
+M19 is reserved by [F23](roadmap/network-rules.md).
+
+- [ ] Stage 1 design reconciliation and migration G1 resolved, root review accepted
+- [ ] Stage 2 Swift model/export/migration, ordered generator and daemon compatibility
+- [ ] Stage 4 macOS list UI/popover/ctl, builds and root review
+- [ ] Stage 6 maintainer visual/live migration, route/DNS and control acceptance
+
+Execution uses the current `roadmap-run` route: root gpt-6-astra/high, fresh
+gpt-6.1-sol/high executor per stage with `fork_turns: "none"`; no implicit publication.
+
+### M21 — Full control through wayforkctl (F25)
+
+Features approved 2026-12-18; Design approved 2026-12-20. The [operation inventory](roadmap/wayforkctl-operations.md)
+and [full-control roadmap](roadmap/wayforkctl-full-control.md) own scope and acceptance;
+the Windows counterpart is [WM23](ROADMAP-windows.md#wm23--full-control-through-wayforkctl-f25).
+M17/F21 and F24/M20 retain their existing acceptance status.
+
+- [x] Stage 1 operation inventory reconciled on both platforms; feature scope approved
+- [x] Stage 2 common contract and platform deltas reviewed; design approved
+- [x] Stages 3–5 installed macOS discovery, diagnosis and guarded tracker workflow accepted
+- [ ] Stages 8–11 remaining operations, protected input and recovery coverage accepted
+- [ ] Stage 12 fresh-agent, locked-desktop and failure-recovery acceptance on isolated macOS
