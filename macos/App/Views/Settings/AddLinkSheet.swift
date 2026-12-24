@@ -237,7 +237,7 @@ struct AddLinkSheet: View {
                 let response = try await SubscriptionFetcher.fetch(url)
                 guard !Task.isCancelled else { return }
                 if !response.sentDeviceID {
-                    model.logs.app(.warning, "subscription: no machine id, device headers not sent")
+                    model.logs.app(.warning, "subscription: no machine id, x-hwid omitted")
                 }
                 if let failure = deviceFailure(response) {
                     subscription = nil

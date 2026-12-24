@@ -70,6 +70,60 @@ import Testing
     #expect(json["password"] as? String == "<redacted>")
 }
 
+@Test func wireGuardPeerSecretsNeverFollowTheAddressOptIn() throws {
+    let input = #"""
+        {"endpoints":[{"private_key":"private-marker","peers":[
+          {"address":"peer.example.invalid","pre_shared_key":"psk-marker"},
+          {"address":"192.0.2.8","pre_shared_key":"second-marker"}
+        ]}]}
+        """#
+    for include in [false, true] {
+        let output = try DiagnosticsSanitizer.sanitizeJSON(
+            input, options: SanitizerOptions(includeServerAddresses: include))
+        #expect(!output.contains("-marker"))
+        #expect(output.components(separatedBy: "<redacted>").count == 4)
+        #expect(output.contains("peer.example.invalid") == include)
+        #expect(output.contains("192.0.2.8") == include)
+    }
+}
+
+@Test func diagnosticsArchiveRedactsKeysInEveryExtractedFile() throws {
+    let manager = FileManager.default
+    let folder = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try manager.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? manager.removeItem(at: folder) }
+    let fixture = #"{"peers":[{"address":"peer.example.invalid","pre_shared_key":"zip-marker"}]}"#
+    for include in [false, true] {
+        let zip = folder.appendingPathComponent("test.zip")
+        let output = folder.appendingPathComponent("unpacked-\(include)")
+        try DiagnosticsArchive.write(
+            to: zip, storeJSON: Data(fixture.utf8), singBoxConfig: fixture,
+            options: SanitizerOptions(includeServerAddresses: include)
+        ) { root in
+            try Data("test".utf8).write(to: root.appendingPathComponent("system.txt"))
+        }
+        let ditto = Process()
+        ditto.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        ditto.arguments = ["-x", "-k", zip.path, output.path]
+        try ditto.run()
+        ditto.waitUntilExit()
+        try #require(ditto.terminationStatus == 0)
+        let files = try manager.contentsOfDirectory(
+            at: output.appendingPathComponent("wayfork-diagnostics"),
+            includingPropertiesForKeys: nil)
+        #expect(
+            Set(files.map(\.lastPathComponent)) == ["store.json", "system.txt", "sing-box.json"])
+        for file in files {
+            let contents = try String(contentsOf: file, encoding: .utf8)
+            #expect(!contents.contains("zip-marker"))
+            if file.pathExtension == "json" {
+                #expect(contents.contains("<redacted>"))
+                #expect(contents.contains("peer.example.invalid") == include)
+            }
+        }
+    }
+}
+
 @Test func sanitizerOutputFormattingAndInvalidInput() throws {
     let output = try DiagnosticsSanitizer.sanitizeJSON(#"{"z":"/tmp/file","a":true}"#)
     #expect(output == "{\n  \"a\" : true,\n  \"z\" : \"/tmp/file\"\n}")

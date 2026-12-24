@@ -38,7 +38,7 @@ class _TunnelsPageState extends State<TunnelsPage> {
         if (!response.sentDeviceId) {
           model.logs.app(
             LogLevel.warning,
-            'subscription: no machine id, device headers not sent',
+            'subscription: no machine id, x-hwid omitted',
           );
         }
         return response;
