@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -451,6 +453,48 @@ void main() {
       );
     });
 
+    test('a DHCP change behind the override updates dns-direct once', () async {
+      h = Harness();
+      await h.startOn();
+      h.dns = SystemDnsSnapshot(
+        const ['198.51.100.53'],
+        h.dns.router,
+        networkServers: const ['198.51.100.53'],
+      );
+      h.networkChanges.add(null);
+      await waitFor(() => h.service.applied.length == 2);
+      final config = jsonDecode(h.service.applied.last.singBox.config) as Map;
+      final servers = config['dns']['servers'] as List;
+      final direct = servers.singleWhere((s) => s['tag'] == 'dns-direct');
+      expect(direct['server'], '198.51.100.53');
+      h.networkChanges.add(null);
+      await h.settle();
+      expect(h.service.applied, hasLength(2));
+    });
+
+    test(
+      'a rejected DHCP update is retried on the next network event',
+      () async {
+        h = Harness();
+        await h.startOn();
+        h.dns = SystemDnsSnapshot(
+          const ['198.51.100.53'],
+          h.dns.router,
+          networkServers: const ['198.51.100.53'],
+        );
+        h.service.applyResult = ApplyResult.failure(
+          DaemonError.startFailed(logTail: const ['synthetic failure']),
+        );
+        h.networkChanges.add(null);
+        await waitFor(
+          () => h.appLog.any((line) => line.startsWith('apply rejected:')),
+        );
+        h.service.applyResult = ApplyResult.success;
+        h.networkChanges.add(null);
+        await waitFor(() => h.service.applied.length == 3);
+      },
+    );
+
     test('an unresolvable server is logged', () async {
       h = Harness();
       h.resolvable.clear();
@@ -647,12 +691,24 @@ void main() {
       await h.startOn();
       await h.settle();
       final applies = h.service.applied.length;
+      // Observe the failure before the timer fires. Pumping a fixed number
+      // of event turns here can consume the entire retry interval on CI.
+      final failed = Completer<void>();
+      void onStatus() {
+        if (h.model.status?.engine is EngineStateFailed &&
+            !failed.isCompleted) {
+          failed.complete();
+        }
+      }
+
+      h.model.addListener(onStatus);
       h.service.current.pushStatus(
         RuntimeStatus(
           engine: const EngineState.failed(reason: 'singbox.startFailed'),
         ),
       );
-      await pumpEventQueue();
+      await failed.future.timeout(const Duration(seconds: 2));
+      h.model.removeListener(onStatus);
       await h.model.turnOff();
       await h.settle();
       expect(h.service.applied, hasLength(applies));
@@ -960,6 +1016,32 @@ AllowedIPs = 0.0.0.0/0
       // No link form: Copy is not offered for WireGuard.
       expect(await h.model.linkURI(added), isNull);
       expect(h.model.maskedLinkURI(added), isEmpty);
+      await h.model.turnOn();
+      Map endpoint() {
+        final config = jsonDecode(h.service.applied.last.singBox.config) as Map;
+        return (config['endpoints'] as List).single as Map;
+      }
+
+      // Peer lookups must survive both missing and stale system DNS. sing-box
+      // resolves on handshake retries, independently of destination DNS.
+      expect(endpoint()['peers'][0]['address'], 'wg.example.net');
+      expect(endpoint()['domain_resolver'], {
+        'server': 'dns-direct',
+        'strategy': 'ipv4_only',
+        'disable_cache': true,
+      });
+      h.resolvable.add('wg.example.net');
+      await h.model.applyNow();
+      expect(endpoint()['peers'][0]['address'], 'wg.example.net');
+      expect(endpoint()['domain_resolver']['disable_cache'], isTrue);
+      final config = jsonDecode(h.service.applied.last.singBox.config) as Map;
+      final servers = config['dns']['servers'] as List;
+      expect(
+        servers.any(
+          (s) => s['tag'] == 'dns-t-${added.id}' && s['server'] == '10.9.0.1',
+        ),
+        isTrue,
+      );
     });
 
     test('renames with validation', () async {

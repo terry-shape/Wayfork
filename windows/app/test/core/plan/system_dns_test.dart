@@ -1,4 +1,5 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:wayfork/core/model/settings.dart';
 import 'package:wayfork/core/plan/system_dns.dart';
 
 void main() {
@@ -40,6 +41,29 @@ void main() {
     );
     expect(manualGateway.routable(overrideAddress: tun), [tun]);
     expect(manualGateway.unroutable(), ['192.168.31.1']);
+  });
+
+  test('only plan-relevant DNS changes reapply behind the override', () {
+    SystemDnsSnapshot make(List<String> network, {String service = 'Wi-Fi'}) =>
+        SystemDnsSnapshot(
+          const ['172.19.0.2'],
+          '192.168.1.1',
+          primaryService: service,
+          networkServers: network,
+        );
+    final old = make(['192.0.2.53']);
+    bool changed(SystemDnsSnapshot next, {DirectDNS? dns}) =>
+        next.requiresApply(
+          old,
+          overrideAddress: '172.19.0.2',
+          directDNS: dns ?? const DirectDNSSystem(),
+        );
+    expect(changed(old), isFalse);
+    expect(changed(make([])), isTrue);
+    expect(changed(make(['198.51.100.53'])), isTrue);
+    expect(changed(make(['192.0.2.53', '192.0.2.54'])), isFalse);
+    expect(changed(make(['192.0.2.53'], service: 'Ethernet')), isTrue);
+    expect(changed(make([]), dns: DirectDNSCustom(['192.0.2.12'])), isFalse);
   });
 
   test('network resolvers stay separate from effective resolvers', () {

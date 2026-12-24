@@ -10,11 +10,16 @@ struct GeneralSettingsView: View {
     @State private var retentionDays = 7
     @State private var exportSheet = false
     @State private var diagnosticsSheet = false
+    @State private var connectionSheet = false
     @State private var importDocument: ExportDocument?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            PageTitle(text: "General").padding(.horizontal, 20).padding(.top, 20)
+            HStack {
+                PageTitle(text: "General")
+                Spacer()
+                Button("Check connection") { connectionSheet = true }
+            }.padding(.horizontal, 20).padding(.top, 20)
             Form {
                 BlockingSection()
                 Section("Startup") {
@@ -130,6 +135,7 @@ struct GeneralSettingsView: View {
         }
         .sheet(isPresented: $exportSheet) { ExportSheet() }
         .sheet(isPresented: $diagnosticsSheet) { DiagnosticsSheet() }
+        .sheet(isPresented: $connectionSheet) { ConnectionCheckSheet() }
         .sheet(item: $importDocument) { document in ImportSheet(document: document) }
     }
 

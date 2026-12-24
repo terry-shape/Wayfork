@@ -109,6 +109,36 @@ abstract final class BlockListText {
 
 /// Strings of the *Can't reach* pane and the flyout line (F19).
 abstract final class FailedText {
+  /// A fixed vocabulary keeps addresses and raw errors out of summaries.
+  static String summary(FailedHost row, {String? exitName}) {
+    final cause = reason(row.reason, exitName: exitName);
+    final stage = row.stage;
+    if (!const {
+      'DNS',
+      'TCP',
+      'TLS',
+      'Route',
+      'UDP',
+      'Target',
+      'Tunnel',
+    }.contains(stage)) {
+      return cause;
+    }
+    if (row.reason.kind == FailureKind.noAnswer) return '$stage timed out';
+    if (row.reason.kind == FailureKind.other) {
+      final text = row.reason.detail.toLowerCase();
+      if (stage == 'TLS') {
+        return text.contains('certificate') || text.contains('x509')
+            ? 'TLS certificate error'
+            : 'TLS handshake failed';
+      }
+      if (stage == 'Route') return 'No route to host';
+      if (stage == 'DNS') return 'DNS lookup failed';
+    }
+    if (row.reason.kind == FailureKind.tunnelDown) return cause;
+    return '$stage · $cause';
+  }
+
   /// How far back the flyout line looks.
   static const recentWindow = Duration(minutes: 5);
 
@@ -159,18 +189,18 @@ abstract final class FailedText {
 
   /// The collapsed strip when nothing failed.
   static String empty({required DateTime? since}) => since == null
-      ? 'Every site your apps tried could be reached.'
-      : 'Every site your apps tried since ${clock(since)} could be reached.';
+      ? 'No failures recorded.'
+      : 'No failures recorded since ${clock(since)}.';
 
-  /// `Showing lines for cdn.example.net · 14 tries, all no answer · went direct`.
+  /// Only the most recent failure and route are known for an aggregated row.
   static String showing({
     required String host,
     required int tries,
     required String reason,
     required String via,
   }) =>
-      'Showing lines for $host · ${tries == 1 ? '1 try' : '$tries tries'}, '
-      'all $reason · went $via';
+      'Showing lines for $host · ${tries == 1 ? '1 try' : '$tries tries'} · '
+      'latest $reason via $via';
 
   /// `3 sites can't be reached`.
   static String flyoutLine(int count) =>

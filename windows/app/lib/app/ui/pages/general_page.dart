@@ -9,6 +9,7 @@ import 'package:wayfork/app/services/log_center.dart';
 import 'package:wayfork/app/ui/app_actions.dart';
 import 'package:wayfork/app/ui/app_scope.dart';
 import 'package:wayfork/app/ui/backup_dialogs.dart';
+import 'package:wayfork/app/ui/connection_check_dialog.dart';
 import 'package:wayfork/app/ui/widgets/components.dart';
 import 'package:wayfork/core/app/import_export.dart';
 import 'package:wayfork/core/app/feature_text.dart';
@@ -229,7 +230,12 @@ class _GeneralPageState extends State<GeneralPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const PageTitle('General'),
+          Row(
+            children: [
+              const Expanded(child: PageTitle('General')),
+              CheckConnectionButton(model),
+            ],
+          ),
           const SizedBox(height: 14),
           Expanded(
             child: SingleChildScrollView(

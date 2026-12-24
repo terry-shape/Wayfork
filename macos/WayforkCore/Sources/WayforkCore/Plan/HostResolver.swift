@@ -54,11 +54,16 @@ public enum HostResolver {
     }
 
     static func resolveIPv4(_ host: String) -> [String] {
+        lookupIPv4(host).addresses
+    }
+
+    static func lookupIPv4(_ host: String) -> (addresses: [String], code: Int32) {
         var hints = addrinfo()
         hints.ai_family = AF_INET
         hints.ai_socktype = SOCK_DGRAM
         var list: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(host, nil, &hints, &list) == 0, let first = list else { return [] }
+        let code = getaddrinfo(host, nil, &hints, &list)
+        guard code == 0, let first = list else { return ([], code) }
         defer { freeaddrinfo(first) }
         var addresses = Set<String>()
         var node: UnsafeMutablePointer<addrinfo>? = first
@@ -75,6 +80,6 @@ public enum HostResolver {
             }
             node = entry.pointee.ai_next
         }
-        return addresses.sorted()
+        return (addresses.sorted(), 0)
     }
 }

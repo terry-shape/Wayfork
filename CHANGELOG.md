@@ -6,6 +6,12 @@ All notable changes to Wayfork are recorded here. The format follows
 
 ## [Unreleased]
 
+- **General → Check connection** compares the current network path and a selected
+  tunnel. Check DNS, TCP, TLS, HTTP responses and recent failures, then copy a
+  summary without endpoint names or raw logs.
+- Update automatic DNS after DHCP changes, preserve provider notices during
+  bounded subscription downloads and improve diagnostic export redaction.
+
 ## [0.14.0] — 2026-12-21
 
 ### Added

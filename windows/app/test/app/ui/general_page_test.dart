@@ -4,6 +4,7 @@ import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:wayfork/app/model/app_model.dart';
 import 'package:wayfork/app/services/diagnostics_exporter.dart';
+import 'package:wayfork/app/services/log_center.dart';
 import 'package:wayfork/app/ui/app_navigation.dart';
 import 'package:wayfork/app/ui/pages/general_page.dart';
 import 'package:wayfork/core/model/rule.dart';
@@ -169,7 +170,7 @@ void main() {
     await tester.tap(find.text('Open Logs Folder'));
     await tester.pumpAndSettle();
     expect(view.folders, hasLength(1));
-    expect(view.folders.single, contains('Wayfork'));
+    expect(view.folders.single, LogCenter.defaultDirectory().path);
   });
 
   testWidgets('the service row carries the version, Repair… the installer', (
@@ -233,7 +234,7 @@ void main() {
     await tester.tap(find.widgetWithText(FilledButton, 'Export…'));
     await pumpUntil(
       tester,
-      () => File(path).existsSync(),
+      () => File(path).existsSync() && File(path).lengthSync() > 0,
       what: 'the export file',
     );
     await tester.pumpAndSettle();

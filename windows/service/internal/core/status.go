@@ -960,6 +960,7 @@ type FailedHost struct {
 	ProcessPath string        `json:"processPath,omitempty"`
 	Exit        string        `json:"exit"`
 	Reason      FailureReason `json:"reason"`
+	Stage       string        `json:"stage,omitempty"`
 	Count       int           `json:"count"`
 	LastSeen    Timestamp     `json:"lastSeen"`
 }
@@ -975,6 +976,9 @@ func (f FailedHost) MarshalJSON() ([]byte, error) {
 	}
 	if f.ProcessPath != "" {
 		object["processPath"] = f.ProcessPath
+	}
+	if f.Stage != "" {
+		object["stage"] = f.Stage
 	}
 	return MarshalWire(object)
 }

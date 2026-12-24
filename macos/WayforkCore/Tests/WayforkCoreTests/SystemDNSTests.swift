@@ -45,6 +45,29 @@ import Testing
 // The network's own resolvers are what `dns-direct` names explicitly; the override never
 // touches them (they live in `State:`, the override in `Setup:`).
 
+@Test func directDNSChangesUnderTheOverride() {
+    let tun = "172.19.0.2"
+    func snapshot(_ servers: [String], service: String = "Wi-Fi") -> SystemDNS.Snapshot {
+        SystemDNS.Snapshot(
+            servers: [tun], router: "192.168.1.1", primaryService: service, networkServers: servers)
+    }
+    let old = snapshot(["192.0.2.53"])
+    let new = snapshot(["198.51.100.53"])
+    let empty = snapshot([])
+    #expect(new.requiresApply(after: old, override: tun, directDNS: .system))
+    #expect(new.requiresApply(after: empty, override: tun, directDNS: .system))
+    #expect(empty.requiresApply(after: new, override: tun, directDNS: .system))
+    #expect(!new.requiresApply(after: new, override: tun, directDNS: .system))
+    #expect(
+        !new.requiresApply(after: old, override: tun, directDNS: .custom(servers: ["192.0.2.1"])))
+    #expect(
+        !snapshot(["192.0.2.53", "192.0.2.54"]).requiresApply(
+            after: old, override: tun, directDNS: .system))
+    #expect(
+        snapshot(["192.0.2.53"], service: "Ethernet").requiresApply(
+            after: old, override: tun, directDNS: .system))
+}
+
 @Test func networkResolversAreKeptApartFromTheEffectiveOnes() {
     let tun = "172.19.0.2"
     let on = SystemDNS.Snapshot(

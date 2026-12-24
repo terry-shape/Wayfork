@@ -487,6 +487,8 @@ public struct FailedHost: Codable, Sendable, Hashable, Identifiable {
     /// never reached an outbound (a blocked lookup).
     public var exit: String
     public var reason: FailureReason
+    /// Best evidence from the latest attempt. Older daemons omit this field.
+    public var stage: String?
     /// Tries since Turn On.
     public var count: Int
     public var lastSeen: Date
@@ -496,12 +498,13 @@ public struct FailedHost: Codable, Sendable, Hashable, Identifiable {
 
     public init(
         host: String, processPath: String? = nil, exit: String, reason: FailureReason,
-        count: Int = 1, lastSeen: Date
+        stage: String? = nil, count: Int = 1, lastSeen: Date
     ) {
         self.host = host
         self.processPath = processPath
         self.exit = exit
         self.reason = reason
+        self.stage = stage
         self.count = count
         self.lastSeen = lastSeen
     }

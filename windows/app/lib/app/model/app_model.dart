@@ -18,6 +18,7 @@ import 'package:wayfork/core/app/recovery_backoff.dart';
 import 'package:wayfork/core/app/rule_editing.dart';
 import 'package:wayfork/core/app/status_text.dart';
 import 'package:wayfork/core/app/traffic_format.dart';
+import 'package:wayfork/core/diagnostics/connection_check.dart';
 import 'package:wayfork/core/ipc/payloads.dart';
 import 'package:wayfork/core/ipc/runtime_plan.dart';
 import 'package:wayfork/core/ipc/service_client.dart';
@@ -55,11 +56,12 @@ part 'app_model_features.dart';
 part 'app_model_groups.dart';
 part 'app_model_import_export.dart';
 part 'app_model_probe.dart';
+part 'app_model_connection_check.dart';
 part 'app_model_rules.dart';
 part 'app_model_lists.dart';
 part 'app_model_tunnels.dart';
 
-/// Resolves OpenVPN server names to IPv4 addresses for the direct route rule.
+/// Resolves external server names for host routes. WireGuard resolves at handshake time.
 typedef HostResolve =
     Future<Map<String, List<String>>> Function(Iterable<String> hosts);
 
@@ -217,6 +219,7 @@ final class AppModel extends ChangeNotifier {
   Timer? _pruneTimer;
   Timer? _trafficStaleTimer;
   SystemDnsSnapshot? _appliedSystemDNS;
+  DateTime? _lastNetworkChange;
   ({DateTime at, List<LocalNetwork> networks})? _localNetworksCache;
 
   Store get store => _store;
@@ -1155,13 +1158,14 @@ final class AppModel extends ChangeNotifier {
     final override = _resolverOverrideAddress;
     final applied = _appliedSystemDNS;
     if (applied != null &&
-        const ListEquality<String>().equals(
-          snapshot.effectiveServers(override),
-          applied.effectiveServers(override),
-        ) &&
-        snapshot.router == applied.router) {
+        !snapshot.requiresApply(
+          applied,
+          overrideAddress: override,
+          directDNS: _store.settings.directDNS,
+        )) {
       return;
     }
+    if (applied != null) _lastNetworkChange = DateTime.now();
     logs.app(
       LogLevel.info,
       'system DNS changed: ${snapshot.effectiveServers(override).join(', ')} '
@@ -1222,7 +1226,7 @@ final class AppModel extends ChangeNotifier {
       );
       return;
     }
-    final hosts = HostResolver.openVPNHosts(_store);
+    final hosts = HostResolver.serverHosts(_store);
     final resolved = await _resolveHosts(hosts);
     for (final host in hosts) {
       if (resolved[host] == null) {
@@ -1234,7 +1238,6 @@ final class AppModel extends ChangeNotifier {
     }
     final systemDNS = _systemDns();
     final override = _resolverOverrideAddress;
-    _appliedSystemDNS = systemDNS;
     for (final resolver in systemDNS.unroutable(overrideAddress: override)) {
       logs.app(
         LogLevel.warning,
@@ -1274,6 +1277,8 @@ final class AppModel extends ChangeNotifier {
     if (!_desiredOn || !_client.isConnected) return;
     try {
       final reply = await _client.apply(result.plan);
+      // A rejected plan must not suppress a retry of the same DHCP update.
+      if (reply.ok) _appliedSystemDNS = systemDNS;
       final error = reply.error;
       if (!reply.ok && error != null) _handleApplyError(error);
     } on ServiceException catch (error) {

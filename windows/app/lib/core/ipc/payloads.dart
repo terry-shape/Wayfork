@@ -1249,6 +1249,7 @@ final class FailedHost {
     this.processPath,
     required this.exit,
     required this.reason,
+    this.stage,
     this.count = 1,
     required this.lastSeen,
   });
@@ -1258,6 +1259,7 @@ final class FailedHost {
     processPath: _optionalString(json, 'processPath'),
     exit: _string(json, 'exit'),
     reason: FailureReason.fromJson(_map(json['reason'], 'reason')),
+    stage: _optionalString(json, 'stage'),
     count: _int(json, 'count'),
     lastSeen: _date(json, 'lastSeen'),
   );
@@ -1271,6 +1273,9 @@ final class FailedHost {
   /// "direct", the tunnel or group id, or "" for a blocked lookup.
   final String exit;
   final FailureReason reason;
+
+  /// Best evidence from the latest attempt. Older services omit this field.
+  final String? stage;
   final int count;
   final DateTime lastSeen;
 
@@ -1282,6 +1287,7 @@ final class FailedHost {
     if (processPath != null) 'processPath': processPath,
     'exit': exit,
     'reason': reason.toJson(),
+    if (stage != null) 'stage': stage,
     'count': count,
     'lastSeen': JsonCoding.encodeDate(lastSeen),
   };
@@ -1293,11 +1299,12 @@ final class FailedHost {
       processPath == other.processPath &&
       exit == other.exit &&
       reason == other.reason &&
+      stage == other.stage &&
       count == other.count &&
       lastSeen == other.lastSeen;
   @override
   int get hashCode =>
-      Object.hash(host, processPath, exit, reason, count, lastSeen);
+      Object.hash(host, processPath, exit, reason, stage, count, lastSeen);
 }
 
 /// Connection counters for one exit since Turn On (F20), fed by the same

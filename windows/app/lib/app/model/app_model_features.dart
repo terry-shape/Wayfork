@@ -249,7 +249,7 @@ extension AppModelFeatures on AppModel {
 
   /// The reason in the user's words for one row.
   String failedReason(FailedHost row) =>
-      FailedText.reason(row.reason, exitName: _store.exitName(row.exit));
+      FailedText.summary(row, exitName: _store.exitName(row.exit));
 
   /// `direct`, the tunnel or group name, or `—` for a blocked lookup.
   String failedVia(FailedHost row) {

@@ -129,7 +129,8 @@ final class AppModel {
     /// Re-applies when the system resolvers or the default gateway change: the resolvers are
     /// routed into the TUN (docs/design/03-routing.md, "Notes on specific choices").
     private var dnsWatcher: SystemDNS.Watcher?
-    private var appliedSystemDNS: SystemDNS.Snapshot?
+    private(set) var appliedSystemDNS: SystemDNS.Snapshot?
+    private(set) var lastNetworkChange: Date?
 
     init(
         secrets: any SecretStore = KeychainSecretStore(),
@@ -916,12 +917,12 @@ final class AppModel {
         let override = resolverOverrideAddress
         // The daemon's own override flipping `Global/DNS` to the TUN address is not a change.
         if let applied = appliedSystemDNS,
-            snapshot.effectiveServers(override: override)
-                == applied.effectiveServers(override: override),
-            snapshot.router == applied.router
+            !snapshot.requiresApply(
+                after: applied, override: override, directDNS: store.settings.directDNS)
         {
             return
         }
+        if appliedSystemDNS != nil { lastNetworkChange = Date() }
         logs.app(
             .info,
             "system DNS changed: \(snapshot.effectiveServers(override: override).joined(separator: ", ")) (gateway \(snapshot.router ?? "none"))"
@@ -1041,12 +1042,10 @@ final class AppModel {
         for host in hosts where resolved[host] == nil {
             logs.app(
                 .warning,
-                "cannot resolve \(host): its OpenVPN server is matched by name only, and a "
-                    + "WireGuard peer left as a name resolves through dns-direct")
+                "cannot resolve \(host): matching the external server by name only")
         }
         let systemDNS = SystemDNS.snapshot()
         let override = resolverOverrideAddress
-        appliedSystemDNS = systemDNS
         for resolver in systemDNS.unroutable(override: override) {
             logs.app(
                 .warning,
@@ -1074,6 +1073,8 @@ final class AppModel {
         )
         do {
             let reply = try await client.apply(result.plan)
+            // A rejected plan must not suppress a retry of the same DHCP update.
+            if reply.ok { appliedSystemDNS = systemDNS }
             lastApplyError = reply.ok ? nil : reply.error.map { "\($0)" } ?? "apply failed"
             if !reply.ok, let error = reply.error {
                 handleApplyError(error, interactive: interactive)

@@ -752,12 +752,12 @@ private func groupedStore() -> (Store, group: TunnelGroup, work: Tunnel, home: T
             == "1 site — which app needs log detail Normal")
     #expect(
         FailedText.showing(host: "a.example", tries: 1, reason: "no answer", via: "direct")
-            == "Showing lines for a.example · 1 try, all no answer · went direct")
+            == "Showing lines for a.example · 1 try · latest no answer via direct")
     #expect(
         FailedText.showing(host: "a.example", tries: 3, reason: "refused", via: "Work")
-            == "Showing lines for a.example · 3 tries, all refused · went Work")
+            == "Showing lines for a.example · 3 tries · latest refused via Work")
     #expect(FailedText.popoverLine(count: 3) == "3 sites can't be reached")
-    #expect(FailedText.empty(since: nil) == "Every site your apps tried could be reached.")
+    #expect(FailedText.empty(since: nil) == "No failures recorded.")
 }
 
 // MARK: - XHTTP: a supervised process like OpenVPN (docs/roadmap/xhttp-xray.md, stage 4b)
